@@ -58,6 +58,7 @@ function newItem() {
         enabled: true,
         text: '',
         role: 'system',
+        collapsed: false,
     };
 }
 
@@ -176,6 +177,49 @@ function inject() {
     }
 }
 
+/* ---------- 스타일 ---------- */
+
+function injectStyle() {
+    if ($('#jogak_style').length) return;
+    $('head').append(`
+    <style id="jogak_style">
+        .jg-wrap{display:flex;flex-direction:column;gap:10px;padding:6px 0}
+        .jg-meta{font-size:12px;opacity:.85;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+        .jg-pill{padding:2px 10px;border-radius:999px;border:1px solid var(--SmartThemeBorderColor);background:rgba(0,0,0,.25);font-weight:600;word-break:break-all}
+        .jg-toolbar{display:flex;gap:6px;flex-wrap:wrap}
+        .jg-btn{flex:1 1 auto;display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:7px 12px;border-radius:8px;border:1px solid var(--SmartThemeBorderColor);background:transparent;color:inherit;cursor:pointer;white-space:nowrap;font-size:13px;width:auto;min-width:0;transition:background .15s,border-color .15s}
+        .jg-btn:hover{background:rgba(255,255,255,.1)}
+        .jg-btn.primary{border-color:var(--SmartThemeQuoteColor,#4a90e2);font-weight:600}
+        .jg-card{border:1px solid var(--SmartThemeBorderColor);border-radius:12px;background:rgba(0,0,0,.22);overflow:hidden}
+        .jg-card-head{display:flex;align-items:center;gap:8px;padding:8px 10px}
+        .jg-card.off .jg-name{opacity:.5}
+        .jg-name{flex:1;min-width:0;font-weight:600}
+        .jg-chev{cursor:pointer;opacity:.7;width:20px;text-align:center;transition:transform .15s;flex:none}
+        .jg-card.jg-collapsed .jg-chev{transform:rotate(-90deg)}
+        .jg-card.jg-collapsed .jg-card-body{display:none}
+        .jg-card-body{padding:0 10px 10px;display:flex;flex-direction:column;gap:8px}
+        .jg-card-body textarea{width:100%;box-sizing:border-box;resize:vertical;min-height:90px;margin:0}
+        .jg-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+        .jg-field{display:flex;flex-direction:column;gap:3px;min-width:0}
+        .jg-field.full{grid-column:1 / -1}
+        .jg-label{font-size:11px;opacity:.7;letter-spacing:.02em}
+        .jg-field select{width:100%;margin:0}
+        .jg-icon-btn{cursor:pointer;opacity:.6;padding:5px 7px;border-radius:6px;flex:none}
+        .jg-icon-btn:hover{opacity:1;background:rgba(255,80,80,.2)}
+        .jg-switch{position:relative;display:inline-block;width:34px;height:20px;flex:none;margin:0}
+        .jg-switch input{opacity:0;width:0;height:0;position:absolute}
+        .jg-slider{position:absolute;inset:0;border-radius:999px;background:rgba(128,128,128,.45);transition:background .15s;cursor:pointer}
+        .jg-slider::before{content:"";position:absolute;width:14px;height:14px;left:3px;top:3px;border-radius:50%;background:#fff;transition:transform .15s}
+        .jg-switch input:checked + .jg-slider{background:var(--SmartThemeQuoteColor,#4a90e2)}
+        .jg-switch input:checked + .jg-slider::before{transform:translateX(14px)}
+        .jg-empty{text-align:center;opacity:.65;font-size:13px;padding:16px;border:1px dashed var(--SmartThemeBorderColor);border-radius:12px}
+        .jg-preview{display:none;font-family:monospace;font-size:12px;border:1px solid var(--SmartThemeBorderColor);border-radius:10px;padding:8px;max-height:260px;overflow:auto;background:rgba(0,0,0,.25)}
+        .jg-preview div{padding:1px 6px;border-radius:4px;white-space:nowrap}
+        .jg-preview .ins{background:rgba(120,200,120,.22);font-weight:600}
+        .jg-preview .dim{opacity:.5}
+    </style>`);
+}
+
 /* ---------- UI ---------- */
 
 function anchorOptionsHtml(pl) {
@@ -199,47 +243,69 @@ function itemHtml(it) {
     const whereDisabled = resolved === START || resolved === END;
     const roleOpt = (r) => `<option value="${r}" ${it.role === r ? 'selected' : ''}>${r}</option>`;
     return `
-    <div class="jogak-item" data-id="${it.id}" style="border:1px solid var(--SmartThemeBorderColor);border-radius:8px;padding:8px;margin:8px 0;">
-        <div style="display:flex;gap:8px;align-items:center;">
-            <input type="checkbox" data-field="enabled" ${it.enabled ? 'checked' : ''} title="사용">
-            <input type="text" class="text_pole" data-field="name" value="${esc(it.name)}" placeholder="이름" style="flex:1;">
-            <div class="menu_button jogak-del" title="삭제"><i class="fa-solid fa-trash"></i></div>
+    <div class="jg-card ${it.collapsed ? 'jg-collapsed' : ''} ${it.enabled ? '' : 'off'}" data-id="${it.id}">
+        <div class="jg-card-head">
+            <div class="jg-chev" title="접기/펼치기"><i class="fa-solid fa-chevron-down"></i></div>
+            <input type="text" class="text_pole jg-name" data-field="name" value="${esc(it.name)}" placeholder="이름">
+            <label class="jg-switch" title="사용">
+                <input type="checkbox" data-field="enabled" ${it.enabled ? 'checked' : ''}>
+                <span class="jg-slider"></span>
+            </label>
+            <div class="jg-icon-btn jg-del" title="삭제"><i class="fa-solid fa-trash"></i></div>
         </div>
-        <textarea class="text_pole textarea_compact" data-field="text" rows="6" placeholder="조각프롬 내용">${esc(it.text)}</textarea>
-        <label>역할</label>
-        <select class="text_pole" data-field="role">${roleOpt('system')}${roleOpt('user')}${roleOpt('assistant')}</select>
-        <label>위치 기준 항목 (현재 프리셋 기준)</label>
-        <select class="text_pole" data-field="anchor">${anchorOptionsHtml(pl)}</select>
-        <label>기준 항목의 어느 쪽?</label>
-        <select class="text_pole" data-field="where" ${whereDisabled ? 'disabled' : ''}>
-            <option value="before" ${pl.where === 'before' ? 'selected' : ''}>위 (앞)</option>
-            <option value="after" ${pl.where !== 'before' ? 'selected' : ''}>아래 (뒤)</option>
-        </select>
+        <div class="jg-card-body">
+            <textarea class="text_pole" data-field="text" rows="5" placeholder="조각프롬 내용">${esc(it.text)}</textarea>
+            <div class="jg-grid">
+                <div class="jg-field">
+                    <span class="jg-label">역할</span>
+                    <select class="text_pole" data-field="role">${roleOpt('system')}${roleOpt('user')}${roleOpt('assistant')}</select>
+                </div>
+                <div class="jg-field">
+                    <span class="jg-label">기준 항목의</span>
+                    <select class="text_pole" data-field="where" ${whereDisabled ? 'disabled' : ''}>
+                        <option value="before" ${pl.where === 'before' ? 'selected' : ''}>위 (앞)</option>
+                        <option value="after" ${pl.where !== 'before' ? 'selected' : ''}>아래 (뒤)</option>
+                    </select>
+                </div>
+                <div class="jg-field full">
+                    <span class="jg-label">위치 기준 항목 (현재 프리셋)</span>
+                    <select class="text_pole" data-field="anchor">${anchorOptionsHtml(pl)}</select>
+                </div>
+            </div>
+        </div>
     </div>`;
 }
 
 function renderList() {
     $('#jogak_preset_name').text(currentPreset());
-    $('#jogak_list').html(S().items.map(itemHtml).join(''));
+    const items = S().items;
+    $('#jogak_list').html(
+        items.length
+            ? items.map(itemHtml).join('')
+            : '<div class="jg-empty">아직 조각프롬이 없어요.<br>위의 “추가” 버튼을 눌러보세요.</div>',
+    );
 }
 
-function previewText() {
+function previewHtml() {
     const items = activeItems();
     const order = baseOrder().filter((e) => !String(e.identifier).startsWith(PREFIX));
+    if (!order.length) return '';
     const built = buildList(order, items);
     return built
         .map((e, i) => {
+            const n = String(i + 1).padStart(2, '\u00a0');
             if (String(e.identifier).startsWith(PREFIX)) {
                 const it = S().items.find((x) => PREFIX + x.id === e.identifier);
-                return `${String(i + 1).padStart(2, ' ')}. ▶ [조각프롬] ${it?.name ?? ''}`;
+                return `<div class="ins">${n}. ▶ ${esc(it?.name ?? '')}</div>`;
             }
-            const off = e.enabled === false ? ' (꺼짐)' : '';
-            return `${String(i + 1).padStart(2, ' ')}.   ${promptName(e.identifier)}${off}`;
+            const off = e.enabled === false;
+            return `<div class="${off ? 'dim' : ''}">${n}. ${esc(promptName(e.identifier))}${off ? ' (꺼짐)' : ''}</div>`;
         })
-        .join('\n');
+        .join('');
 }
 
 function buildUI() {
+    injectStyle();
     const html = `
     <div class="jogak-prom-settings">
         <div class="inline-drawer">
@@ -248,14 +314,16 @@ function buildUI() {
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
             <div class="inline-drawer-content">
-                <small>Chat Completion 전용 · 현재 프리셋: <b id="jogak_preset_name"></b></small>
-                <div style="display:flex;gap:8px;margin-top:6px;">
-                    <div class="menu_button" id="jogak_add">+ 조각프롬 추가</div>
-                    <div class="menu_button" id="jogak_refresh">목록 새로고침</div>
-                    <div class="menu_button" id="jogak_preview">순서 미리보기</div>
+                <div class="jg-wrap">
+                    <div class="jg-meta">Chat Completion 전용 · 현재 프리셋 <span class="jg-pill" id="jogak_preset_name"></span></div>
+                    <div class="jg-toolbar">
+                        <div class="jg-btn primary" id="jogak_add"><i class="fa-solid fa-plus"></i> 추가</div>
+                        <div class="jg-btn" id="jogak_refresh"><i class="fa-solid fa-rotate"></i> 새로고침</div>
+                        <div class="jg-btn" id="jogak_preview"><i class="fa-solid fa-list-ol"></i> 순서 미리보기</div>
+                    </div>
+                    <div class="jg-preview" id="jogak_preview_out"></div>
+                    <div id="jogak_list"></div>
                 </div>
-                <pre id="jogak_preview_out" style="display:none;white-space:pre-wrap;font-size:12px;margin-top:8px;"></pre>
-                <div id="jogak_list"></div>
             </div>
         </div>
     </div>`;
@@ -267,7 +335,14 @@ function buildUI() {
 
     $('#jogak_preview').on('click', () => {
         const $out = $('#jogak_preview_out');
-        $out.text(previewText() || '(프롬프트 목록을 읽지 못했어요. Chat Completion으로 연결돼 있는지 확인하세요)').toggle();
+        if ($out.is(':visible')) {
+            $out.hide();
+            return;
+        }
+        $out.html(
+            previewHtml() ||
+                '<div>프롬프트 목록을 읽지 못했어요. Chat Completion으로 연결돼 있는지 확인하세요.</div>',
+        ).show();
     });
 
     $('#jogak_add').on('click', () => {
@@ -276,22 +351,32 @@ function buildUI() {
         renderList();
     });
 
+    $('#jogak_list').on('click', '.jg-chev', function () {
+        const $card = $(this).closest('.jg-card');
+        const it = S().items.find((x) => x.id === $card.attr('data-id'));
+        if (!it) return;
+        it.collapsed = !it.collapsed;
+        $card.toggleClass('jg-collapsed', it.collapsed);
+        saveSettingsDebounced();
+    });
+
     $('#jogak_list').on('input change', '[data-field]', function () {
-        const $item = $(this).closest('.jogak-item');
-        const id = $item.attr('data-id');
+        const $card = $(this).closest('.jg-card');
+        const id = $card.attr('data-id');
         const it = S().items.find((x) => x.id === id);
         if (!it) return;
         const f = $(this).attr('data-field');
 
         if (f === 'enabled') {
             it.enabled = this.checked;
+            $card.toggleClass('off', !it.enabled);
         } else if (f === 'anchor') {
             setPlacement(id, {
                 anchor: this.value,
                 anchorName: $(this).find(':selected').attr('data-name') || '',
             });
             const fixed = this.value === START || this.value === END;
-            $item.find('[data-field="where"]').prop('disabled', fixed);
+            $card.find('[data-field="where"]').prop('disabled', fixed);
         } else if (f === 'where') {
             setPlacement(id, { where: this.value });
         } else {
@@ -300,8 +385,8 @@ function buildUI() {
         saveSettingsDebounced();
     });
 
-    $('#jogak_list').on('click', '.jogak-del', function () {
-        const id = $(this).closest('.jogak-item').attr('data-id');
+    $('#jogak_list').on('click', '.jg-del', function () {
+        const id = $(this).closest('.jg-card').attr('data-id');
         const idx = S().items.findIndex((x) => x.id === id);
         if (idx < 0) return;
         if (!confirm(`"${S().items[idx].name || '이름 없음'}" 조각프롬을 삭제할까요?`)) return;

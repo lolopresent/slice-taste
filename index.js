@@ -5,12 +5,14 @@ import {
     main_api,
 } from '../../../../script.js';
 import { extension_settings } from '../../../extensions.js';
-import { oai_settings } from '../../../openai.js';
+import * as openai from '../../../openai.js';
 
+const { oai_settings } = openai;
 const MODULE = 'jogak_prom';
 const PREFIX = 'jogak_prom_';
 const START = '__start__';
 const END = '__end__';
+let injectedOrder;
 
 /* ---------- 유틸 ---------- */
 
@@ -43,12 +45,10 @@ function promptName(identifier) {
     return p?.name || identifier;
 }
 
-// 현재 프리셋의 프롬프트 순서 (가장 긴 order 기준)
 function baseOrder() {
-    const orders = oai_settings.prompt_order;
-    if (!Array.isArray(orders) || !orders.length) return [];
-    const best = orders.reduce((a, b) => ((b.order?.length || 0) > (a.order?.length || 0) ? b : a));
-    return best.order || [];
+    if (main_api !== 'openai') return null;
+    const manager = openai.promptManager;
+    return manager?.getPromptOrderForCharacter(manager.activeCharacter) ?? null;
 }
 
 function newItem() {
@@ -89,26 +89,30 @@ function resolveAnchorId(out, pl) {
     if (pl.anchor === START || pl.anchor === END) return pl.anchor;
     if (out.some((e) => e.identifier === pl.anchor)) return pl.anchor;
     if (pl.anchorName) {
-        const hit = out.find((e) => promptName(e.identifier) === pl.anchorName);
-        if (hit) return hit.identifier;
+        const matches = out.filter((e) => promptName(e.identifier) === pl.anchorName);
+        if (matches.length === 1) return matches[0].identifier;
     }
-    return null; // 못 찾음 → 맨 끝으로
+    return null;
 }
 
-// list(order 배열)에 조각프롬 항목을 끼워 넣은 새 배열을 돌려준다
 function buildList(list, items) {
     const out = list
         .filter((e) => !String(e.identifier).startsWith(PREFIX))
         .map((e) => ({ ...e }));
 
     const groups = new Map();
+    const inserted = [];
+    const skipped = [];
     for (const it of items) {
         const pl = getPlacement(it.id);
         const anchorId = resolveAnchorId(out, pl);
-        let key;
-        if (anchorId === null) key = `${END}|after`;
-        else if (anchorId === START || anchorId === END) key = `${anchorId}|after`;
-        else key = `${anchorId}|${pl.where === 'before' ? 'before' : 'after'}`;
+        if (anchorId === null) {
+            skipped.push(it);
+            continue;
+        }
+        inserted.push(it);
+        const where = anchorId === START || anchorId === END ? 'after' : pl.where;
+        const key = `${anchorId}|${where === 'before' ? 'before' : 'after'}`;
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key).push(it.id);
     }
@@ -127,7 +131,7 @@ function buildList(list, items) {
         }
         out.splice(idx, 0, ...ids.map((id) => ({ identifier: PREFIX + id, enabled: true })));
     }
-    return out;
+    return { order: out, inserted, skipped };
 }
 
 /* ---------- 주입 / 제거 (메모리 상에서만, 프리셋 파일은 건드리지 않음) ---------- */
@@ -139,14 +143,11 @@ function strip() {
             if (String(arr[i].identifier).startsWith(PREFIX)) arr.splice(i, 1);
         }
     }
-    const orders = oai_settings.prompt_order;
-    if (Array.isArray(orders)) {
-        for (const entry of orders) {
-            if (!Array.isArray(entry.order)) continue;
-            for (let i = entry.order.length - 1; i >= 0; i--) {
-                if (String(entry.order[i].identifier).startsWith(PREFIX)) entry.order.splice(i, 1);
-            }
+    if (injectedOrder) {
+        for (let i = injectedOrder.length - 1; i >= 0; i--) {
+            if (String(injectedOrder[i].identifier).startsWith(PREFIX)) injectedOrder.splice(i, 1);
         }
+        injectedOrder = undefined;
     }
 }
 
@@ -154,10 +155,11 @@ function inject() {
     if (main_api !== 'openai') return;
     strip();
     const items = activeItems();
-    if (!items.length) return;
-    if (!Array.isArray(oai_settings.prompts) || !Array.isArray(oai_settings.prompt_order)) return;
+    const order = baseOrder();
+    if (!items.length || !order?.length || !Array.isArray(oai_settings.prompts)) return;
+    const built = buildList(order, items);
 
-    for (const it of items) {
+    for (const it of built.inserted) {
         oai_settings.prompts.push({
             identifier: PREFIX + it.id,
             name: it.name || '조각프롬',
@@ -171,10 +173,8 @@ function inject() {
             forbid_overrides: false,
         });
     }
-    for (const entry of oai_settings.prompt_order) {
-        if (!Array.isArray(entry.order)) continue;
-        entry.order.splice(0, entry.order.length, ...buildList(entry.order, items));
-    }
+    order.splice(0, order.length, ...built.order);
+    injectedOrder = order;
 }
 
 /* ---------- 스타일 ---------- */
@@ -224,12 +224,11 @@ function injectStyle() {
 
 /* ---------- UI ---------- */
 
-function anchorOptionsHtml(pl) {
-    const order = baseOrder().filter((e) => !String(e.identifier).startsWith(PREFIX));
-    const selected = resolveAnchorId(order, pl) ?? END;
+function anchorOptionsHtml(order, selected) {
     const opt = (value, label, name = '') =>
         `<option value="${esc(value)}" data-name="${esc(name)}" ${value === selected ? 'selected' : ''}>${esc(label)}</option>`;
     const parts = [opt(START, '⏫ 맨 처음')];
+    if (selected === null) parts.unshift('<option value="" disabled selected>기준 항목을 찾을 수 없음</option>');
     for (const e of order) {
         const nm = promptName(e.identifier);
         parts.push(opt(e.identifier, nm + (e.enabled === false ? ' (꺼짐)' : ''), nm));
@@ -240,9 +239,9 @@ function anchorOptionsHtml(pl) {
 
 function itemHtml(it) {
     const pl = getPlacement(it.id);
-    const order = baseOrder().filter((e) => !String(e.identifier).startsWith(PREFIX));
-    const resolved = resolveAnchorId(order, pl) ?? END;
-    const whereDisabled = resolved === START || resolved === END;
+    const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX));
+    const resolved = resolveAnchorId(order, pl);
+    const whereDisabled = resolved === null || resolved === START || resolved === END;
     const roleOpt = (r) => `<option value="${r}" ${it.role === r ? 'selected' : ''}>${r}</option>`;
     const presets = it.positionPresets || [];
     const positionOptions = presets.map(({ name }, index) =>
@@ -274,7 +273,7 @@ function itemHtml(it) {
                 </div>
                 <div class="jg-field full">
                     <span class="jg-label">위치 기준 항목 (현재 프리셋)</span>
-                    <select class="text_pole" data-field="anchor">${anchorOptionsHtml(pl)}</select>
+                    <select class="text_pole" data-field="anchor" ${order.length ? '' : 'disabled'}>${anchorOptionsHtml(order, resolved)}</select>
                 </div>
                 <label class="jg-field full">
                     <span class="jg-label">저장한 위치 프리셋</span>
@@ -311,10 +310,10 @@ function refreshPreview() {
 
 function previewHtml() {
     const items = activeItems();
-    const order = baseOrder().filter((e) => !String(e.identifier).startsWith(PREFIX));
-    if (!order.length) return '';
+    const order = baseOrder();
+    if (!order?.length) return '';
     const built = buildList(order, items);
-    return built
+    const rows = built.order
         .map((e, i) => {
             const n = String(i + 1).padStart(2, '\u00a0');
             if (String(e.identifier).startsWith(PREFIX)) {
@@ -325,6 +324,9 @@ function previewHtml() {
             return `<div class="${off ? 'dim' : ''}">${n}. ${esc(promptName(e.identifier))}${off ? ' (꺼짐)' : ''}</div>`;
         })
         .join('');
+    const skipped = built.skipped.map((it) =>
+        `<div class="dim">${esc(it.name || '조각프롬')} · 기준 항목을 찾을 수 없어 건너뜀</div>`).join('');
+    return rows + skipped;
 }
 
 function buildUI() {
@@ -430,15 +432,21 @@ function buildUI() {
             index = presets.findIndex((preset) => preset.name === name);
             if (index >= 0 && !confirm(`“${name}” 위치 프리셋을 덮어쓸까요?`)) return;
             if (index < 0) index = presets.length;
-            presets[index] = { name, placement: { ...getPlacement(it.id) } };
+            const placement = getPlacement(it.id);
+            const order = baseOrder();
+            if (!order?.length || resolveAnchorId(order, placement) === null) {
+                window.alert('현재 위치의 기준 항목을 확인한 뒤 저장해 주세요.');
+                return;
+            }
+            presets[index] = { name, placement: { ...placement } };
             it.positionPresets = presets;
         } else {
             const preset = presets[index];
             if (!preset) return;
             if (action === 'apply') {
-                const order = baseOrder().filter((entry) => !String(entry.identifier).startsWith(PREFIX));
-                if (resolveAnchorId(order, preset.placement) === null) {
-                    window.alert('현재 Chat Completion 프리셋에 저장된 기준 항목이 없어요.');
+                const order = baseOrder();
+                if (!order?.length || resolveAnchorId(order, preset.placement) === null) {
+                    window.alert('현재 프롬프트 목록에서 저장된 기준 항목을 하나로 특정할 수 없어요.');
                     return;
                 }
                 setPlacement(it.id, preset.placement);
@@ -488,4 +496,5 @@ jQuery(() => {
     on(event_types.GENERATION_STOPPED, strip);
     on(event_types.OAI_PRESET_CHANGED_BEFORE, strip);
     on(event_types.OAI_PRESET_CHANGED_AFTER, () => setTimeout(renderList, 0));
+    on(event_types.CHAT_CHANGED, () => setTimeout(renderList, 0));
 });

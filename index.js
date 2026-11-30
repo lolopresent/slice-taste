@@ -75,8 +75,8 @@ function getPlacement(itemId) {
 function setPlacement(itemId, patch) {
     const preset = currentPreset();
     const cur = getPlacement(itemId);
-    S().placements[preset] = S().placements[preset] || {};
-    S().placements[preset][itemId] = { ...cur, ...patch };
+    const placements = Object.hasOwn(S().placements, preset) ? S().placements[preset] : {};
+    S().placements = { ...S().placements, [preset]: { ...placements, [itemId]: { ...cur, ...patch } } };
 }
 
 /* ---------- 순서 계산 ---------- */
@@ -189,6 +189,7 @@ function injectStyle() {
         .jg-toolbar{display:flex;gap:6px;flex-wrap:wrap}
         .jg-btn{flex:1 1 auto;display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:7px 12px;border-radius:8px;border:1px solid var(--SmartThemeBorderColor);background:transparent;color:inherit;cursor:pointer;white-space:nowrap;font-size:13px;width:auto;min-width:0;transition:background .15s,border-color .15s}
         .jg-btn:hover{background:rgba(255,255,255,.1)}
+        .jg-btn:disabled{opacity:.45;cursor:default}
         .jg-btn.primary{border-color:var(--SmartThemeQuoteColor,#4a90e2);font-weight:600}
         .jg-card{border:1px solid var(--SmartThemeBorderColor);border-radius:12px;background:rgba(0,0,0,.22);overflow:hidden}
         .jg-card-head{display:flex;align-items:center;gap:8px;padding:8px 10px}
@@ -202,6 +203,7 @@ function injectStyle() {
         .jg-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
         .jg-field{display:flex;flex-direction:column;gap:3px;min-width:0}
         .jg-field.full{grid-column:1 / -1}
+        .jg-position-actions{grid-column:1 / -1}
         .jg-label{font-size:11px;opacity:.7;letter-spacing:.02em}
         .jg-field select{width:100%;margin:0}
         .jg-icon-btn{cursor:pointer;opacity:.6;padding:5px 7px;border-radius:6px;flex:none}
@@ -242,6 +244,9 @@ function itemHtml(it) {
     const resolved = resolveAnchorId(order, pl) ?? END;
     const whereDisabled = resolved === START || resolved === END;
     const roleOpt = (r) => `<option value="${r}" ${it.role === r ? 'selected' : ''}>${r}</option>`;
+    const presets = it.positionPresets || [];
+    const positionOptions = presets.map(({ name }, index) =>
+        `<option value="${index}">${esc(name)}</option>`).join('');
     return `
     <div class="jg-card ${it.collapsed ? 'jg-collapsed' : ''} ${it.enabled ? '' : 'off'}" data-id="${it.id}">
         <div class="jg-card-head">
@@ -271,6 +276,18 @@ function itemHtml(it) {
                     <span class="jg-label">위치 기준 항목 (현재 프리셋)</span>
                     <select class="text_pole" data-field="anchor">${anchorOptionsHtml(pl)}</select>
                 </div>
+                <label class="jg-field full">
+                    <span class="jg-label">저장한 위치 프리셋</span>
+                    <select class="text_pole jg-position-preset">
+                        <option value="">${presets.length ? '위치 프리셋 선택' : '저장한 위치 없음'}</option>
+                        ${positionOptions}
+                    </select>
+                </label>
+                <div class="jg-toolbar jg-position-actions">
+                    <button type="button" class="jg-btn" data-position-action="save">현재 위치 저장</button>
+                    <button type="button" class="jg-btn" data-position-action="apply" disabled>적용</button>
+                    <button type="button" class="jg-btn" data-position-action="delete" disabled>프리셋 삭제</button>
+                </div>
             </div>
         </div>
     </div>`;
@@ -284,6 +301,12 @@ function renderList() {
             ? items.map(itemHtml).join('')
             : '<div class="jg-empty">아직 조각프롬이 없어요.<br>위의 “추가” 버튼을 눌러보세요.</div>',
     );
+    refreshPreview();
+}
+
+function refreshPreview() {
+    const $out = $('#jogak_preview_out');
+    if ($out.is(':visible')) $out.html(previewHtml() || '<div>프롬프트 목록을 읽지 못했어요.</div>');
 }
 
 function previewHtml() {
@@ -383,6 +406,54 @@ function buildUI() {
             it[f] = String(this.value);
         }
         saveSettingsDebounced();
+        refreshPreview();
+    });
+
+    $('#jogak_list').on('change', '.jg-position-preset', function () {
+        $(this).closest('.jg-card').find('[data-position-action="apply"], [data-position-action="delete"]')
+            .prop('disabled', this.value === '');
+    });
+
+    $('#jogak_list').on('click', '[data-position-action]', function () {
+        const $card = $(this).closest('.jg-card');
+        const it = S().items.find((item) => item.id === $card.attr('data-id'));
+        if (!it) return;
+
+        const presets = it.positionPresets || [];
+        const selection = $card.find('.jg-position-preset').val();
+        let index = selection === '' ? -1 : Number(selection);
+        const action = this.dataset.positionAction;
+
+        if (action === 'save') {
+            const name = window.prompt('저장할 위치 프리셋 이름을 입력하세요.')?.trim();
+            if (!name) return;
+            index = presets.findIndex((preset) => preset.name === name);
+            if (index >= 0 && !confirm(`“${name}” 위치 프리셋을 덮어쓸까요?`)) return;
+            if (index < 0) index = presets.length;
+            presets[index] = { name, placement: { ...getPlacement(it.id) } };
+            it.positionPresets = presets;
+        } else {
+            const preset = presets[index];
+            if (!preset) return;
+            if (action === 'apply') {
+                const order = baseOrder().filter((entry) => !String(entry.identifier).startsWith(PREFIX));
+                if (resolveAnchorId(order, preset.placement) === null) {
+                    window.alert('현재 Chat Completion 프리셋에 저장된 기준 항목이 없어요.');
+                    return;
+                }
+                setPlacement(it.id, preset.placement);
+            } else {
+                if (!confirm(`“${preset.name}” 위치 프리셋을 삭제할까요?`)) return;
+                presets.splice(index, 1);
+                index = -1;
+            }
+        }
+
+        saveSettingsDebounced();
+        const $updated = $(itemHtml(it).trim());
+        $card.replaceWith($updated);
+        $updated.find('.jg-position-preset').val(index < 0 ? '' : String(index)).trigger('change').focus();
+        refreshPreview();
     });
 
     $('#jogak_list').on('click', '.jg-del', function () {

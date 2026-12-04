@@ -8,10 +8,13 @@ import { extension_settings } from '../../../extensions.js';
 import * as openai from '../../../openai.js';
 
 const { oai_settings } = openai;
+// 조각프롬 자동삽입 v3.2.1 (변경 내역은 CHANGELOG.md)
+const VERSION = '3.2.1';
 const MODULE = 'jogak_prom';
 const PREFIX = 'jogak_prom_';
 const START = '__start__';
 const END = '__end__';
+const ROLES = ['system', 'user', 'assistant'];
 let injectedOrder;
 
 /* ---------- 유틸 ---------- */
@@ -81,8 +84,12 @@ function setPlacement(itemId, patch) {
 
 /* ---------- 순서 계산 ---------- */
 
+function isOurs(entry) {
+    return String(entry?.identifier ?? '').startsWith(PREFIX);
+}
+
 function activeItems() {
-    return S().items.filter((it) => it.enabled && it.text.trim());
+    return S().items.filter((it) => it.enabled && String(it.text ?? '').trim());
 }
 
 function resolveAnchorId(out, pl) {
@@ -96,9 +103,8 @@ function resolveAnchorId(out, pl) {
 }
 
 function buildList(list, items) {
-    const out = list
-        .filter((e) => !String(e.identifier).startsWith(PREFIX))
-        .map((e) => ({ ...e }));
+    // 원본 항목 객체를 그대로 유지 (복제본으로 바꿔치기하지 않음)
+    const out = list.filter((e) => !isOurs(e));
 
     const groups = new Map();
     const inserted = [];
@@ -136,24 +142,36 @@ function buildList(list, items) {
 
 /* ---------- 주입 / 제거 (메모리 상에서만, 프리셋 파일은 건드리지 않음) ---------- */
 
-function strip() {
-    const arr = oai_settings.prompts;
-    if (Array.isArray(arr)) {
-        for (let i = arr.length - 1; i >= 0; i--) {
-            if (String(arr[i].identifier).startsWith(PREFIX)) arr.splice(i, 1);
-        }
+function removeOurs(arr) {
+    if (!Array.isArray(arr)) return;
+    for (let i = arr.length - 1; i >= 0; i--) {
+        if (isOurs(arr[i])) arr.splice(i, 1);
     }
-    if (injectedOrder) {
-        for (let i = injectedOrder.length - 1; i >= 0; i--) {
-            if (String(injectedOrder[i].identifier).startsWith(PREFIX)) injectedOrder.splice(i, 1);
-        }
-        injectedOrder = undefined;
+}
+
+// 주입한 항목을 모두 제거. 생성이 중간에 끊겨 정리 이벤트가 안 온 경우나
+// 이전 버전에서 설정/프리셋에 남은 찌꺼기까지 모든 캐릭터의 순서 목록에서 청소한다.
+function strip() {
+    removeOurs(oai_settings.prompts);
+    removeOurs(injectedOrder);
+    injectedOrder = undefined;
+    if (Array.isArray(oai_settings.prompt_order)) {
+        for (const list of oai_settings.prompt_order) removeOurs(list?.order);
     }
 }
 
 function inject() {
-    if (main_api !== 'openai') return;
     strip();
+    if (main_api !== 'openai') return;
+    try {
+        doInject();
+    } catch (err) {
+        console.error('[조각프롬] 주입 실패, 이번 생성은 조각프롬 없이 진행합니다.', err);
+        strip();
+    }
+}
+
+function doInject() {
     const items = activeItems();
     const order = baseOrder();
     if (!items.length || !order?.length || !Array.isArray(oai_settings.prompts)) return;
@@ -163,8 +181,8 @@ function inject() {
         oai_settings.prompts.push({
             identifier: PREFIX + it.id,
             name: it.name || '조각프롬',
-            role: it.role || 'system',
-            content: it.text,
+            role: ROLES.includes(it.role) ? it.role : 'system',
+            content: String(it.text),
             system_prompt: false,
             marker: false,
             injection_position: 0,
@@ -219,6 +237,7 @@ function injectStyle() {
         .jg-preview div{padding:1px 6px;border-radius:4px;white-space:nowrap}
         .jg-preview .ins{background:rgba(120,200,120,.22);font-weight:600}
         .jg-preview .dim{opacity:.5}
+        @media (max-width:480px){.jg-grid{grid-template-columns:1fr}.jg-btn{padding:7px 8px}}
     </style>`);
 }
 
@@ -239,7 +258,7 @@ function anchorOptionsHtml(order, selected) {
 
 function itemHtml(it) {
     const pl = getPlacement(it.id);
-    const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX));
+    const order = (baseOrder() ?? []).filter((e) => !isOurs(e));
     const resolved = resolveAnchorId(order, pl);
     const whereDisabled = resolved === null || resolved === START || resolved === END;
     const roleOpt = (r) => `<option value="${r}" ${it.role === r ? 'selected' : ''}>${r}</option>`;
@@ -247,7 +266,7 @@ function itemHtml(it) {
     const positionOptions = presets.map(({ name }, index) =>
         `<option value="${index}">${esc(name)}</option>`).join('');
     return `
-    <div class="jg-card ${it.collapsed ? 'jg-collapsed' : ''} ${it.enabled ? '' : 'off'}" data-id="${it.id}">
+    <div class="jg-card ${it.collapsed ? 'jg-collapsed' : ''} ${it.enabled ? '' : 'off'}" data-id="${esc(it.id)}">
         <div class="jg-card-head">
             <div class="jg-chev" title="접기/펼치기"><i class="fa-solid fa-chevron-down"></i></div>
             <input type="text" class="text_pole jg-name" data-field="name" value="${esc(it.name)}" placeholder="이름">
@@ -316,9 +335,9 @@ function previewHtml() {
     const rows = built.order
         .map((e, i) => {
             const n = String(i + 1).padStart(2, '\u00a0');
-            if (String(e.identifier).startsWith(PREFIX)) {
+            if (isOurs(e)) {
                 const it = S().items.find((x) => PREFIX + x.id === e.identifier);
-                return `<div class="ins">${n}. ▶ ${esc(it?.name ?? '')}</div>`;
+                return `<div class="ins">${n}. ▶ ${esc(it?.name || '조각프롬')}</div>`;
             }
             const off = e.enabled === false;
             return `<div class="${off ? 'dim' : ''}">${n}. ${esc(promptName(e.identifier))}${off ? ' (꺼짐)' : ''}</div>`;
@@ -340,7 +359,7 @@ function buildUI() {
             </div>
             <div class="inline-drawer-content">
                 <div class="jg-wrap">
-                    <div class="jg-meta">Chat Completion 전용 · 현재 프리셋 <span class="jg-pill" id="jogak_preset_name"></span></div>
+                    <div class="jg-meta">v${VERSION} · Chat Completion 전용 · 현재 프리셋 <span class="jg-pill" id="jogak_preset_name"></span></div>
                     <div class="jg-toolbar">
                         <div class="jg-btn primary" id="jogak_add"><i class="fa-solid fa-plus"></i> 추가</div>
                         <div class="jg-btn" id="jogak_refresh"><i class="fa-solid fa-rotate"></i> 새로고침</div>
@@ -427,29 +446,29 @@ function buildUI() {
         const action = this.dataset.positionAction;
 
         if (action === 'save') {
-            const name = window.prompt('저장할 위치 프리셋 이름을 입력하세요.')?.trim();
+            const placement = getPlacement(it.id);
+            const order = (baseOrder() ?? []).filter((e) => !isOurs(e));
+            if (!order.length || resolveAnchorId(order, placement) === null) {
+                window.alert('현재 위치의 기준 항목을 확인한 뒤 저장해 주세요.');
+                return;
+            }
+            const name = window.prompt('저장할 위치 프리셋 이름을 입력하세요.')?.trim().slice(0, 100);
             if (!name) return;
             index = presets.findIndex((preset) => preset.name === name);
             if (index >= 0 && !confirm(`“${name}” 위치 프리셋을 덮어쓸까요?`)) return;
             if (index < 0) index = presets.length;
-            const placement = getPlacement(it.id);
-            const order = baseOrder();
-            if (!order?.length || resolveAnchorId(order, placement) === null) {
-                window.alert('현재 위치의 기준 항목을 확인한 뒤 저장해 주세요.');
-                return;
-            }
             presets[index] = { name, placement: { ...placement } };
             it.positionPresets = presets;
         } else {
             const preset = presets[index];
             if (!preset) return;
             if (action === 'apply') {
-                const order = baseOrder();
-                if (!order?.length || resolveAnchorId(order, preset.placement) === null) {
+                const order = (baseOrder() ?? []).filter((e) => !isOurs(e));
+                if (!order.length || resolveAnchorId(order, preset.placement) === null) {
                     window.alert('현재 프롬프트 목록에서 저장된 기준 항목을 하나로 특정할 수 없어요.');
                     return;
                 }
-                setPlacement(it.id, preset.placement);
+                setPlacement(it.id, { ...preset.placement });
             } else {
                 if (!confirm(`“${preset.name}” 위치 프리셋을 삭제할까요?`)) return;
                 presets.splice(index, 1);
@@ -470,7 +489,9 @@ function buildUI() {
         if (idx < 0) return;
         if (!confirm(`"${S().items[idx].name || '이름 없음'}" 조각프롬을 삭제할까요?`)) return;
         S().items.splice(idx, 1);
-        for (const preset of Object.keys(S().placements)) delete S().placements[preset][id];
+        for (const map of Object.values(S().placements)) {
+            if (map && typeof map === 'object') delete map[id];
+        }
         saveSettingsDebounced();
         renderList();
     });
@@ -478,16 +499,56 @@ function buildUI() {
 
 /* ---------- 초기화 ---------- */
 
+function sanitizeItem(raw, seen) {
+    if (!raw || typeof raw !== 'object') return null;
+    const it = { ...newItem(), ...raw };
+    it.id = String(raw.id ?? '');
+    if (!it.id || seen.has(it.id)) it.id = newItem().id;
+    seen.add(it.id);
+    it.name = String(it.name ?? '');
+    it.text = String(it.text ?? '');
+    it.enabled = it.enabled !== false;
+    it.collapsed = it.collapsed === true;
+    if (!ROLES.includes(it.role)) it.role = 'system';
+    it.positionPresets = Array.isArray(raw.positionPresets)
+        ? raw.positionPresets.filter((p) => p && typeof p.name === 'string' && p.placement && typeof p.placement === 'object')
+        : [];
+    return it;
+}
+
+function loadSettings() {
+    const saved = extension_settings[MODULE] && typeof extension_settings[MODULE] === 'object' ? extension_settings[MODULE] : {};
+    const next = { items: [], placements: {}, ...saved };
+
+    // v1.x(단일 텍스트) → v3 마이그레이션: 기존 텍스트를 첫 조각프롬으로 옮긴다 (기존 키는 롤백 대비 보존)
+    if (!Array.isArray(saved.items) && typeof saved.text === 'string' && saved.text.trim()) {
+        next.items = [{
+            ...newItem(),
+            name: '조각프롬 (이전 버전에서 가져옴)',
+            enabled: saved.enabled !== false,
+            text: saved.text,
+            role: ROLES.includes(saved.role) ? saved.role : 'system',
+        }];
+    }
+
+    const seen = new Set();
+    next.items = (Array.isArray(next.items) ? next.items : []).map((x) => sanitizeItem(x, seen)).filter(Boolean);
+    if (!next.placements || typeof next.placements !== 'object' || Array.isArray(next.placements)) next.placements = {};
+    next.version = VERSION;
+    extension_settings[MODULE] = next;
+}
+
 jQuery(() => {
-    const saved = extension_settings[MODULE] || {};
-    extension_settings[MODULE] = { items: [], placements: {}, ...saved };
-    if (!Array.isArray(S().items)) S().items = [];
-    if (!S().placements || typeof S().placements !== 'object') S().placements = {};
+    loadSettings();
+    strip(); // 이전 버전이 설정에 남겼을 수 있는 찌꺼기 제거
+    saveSettingsDebounced();
 
     buildUI();
 
-    // 생성 직전에 넣고, 프롬프트가 조립되면 바로 뺀다
-    on(event_types.GENERATION_STARTED, (type) => {
+    // 생성 직전에 넣고, 프롬프트가 조립되면 바로 뺀다.
+    // GENERATION_STARTED는 슬래시 명령으로 생성이 취소돼도 발생해 정리 이벤트 없이 찌꺼기가 남으므로,
+    // 명령 처리 이후에 발생하는 GENERATION_AFTER_COMMANDS를 우선 사용한다 (구버전 ST는 STARTED로 대체).
+    on(event_types.GENERATION_AFTER_COMMANDS ?? event_types.GENERATION_STARTED, (type) => {
         if (type === 'quiet') return;
         inject();
     });
@@ -495,6 +556,12 @@ jQuery(() => {
     on(event_types.GENERATION_ENDED, strip);
     on(event_types.GENERATION_STOPPED, strip);
     on(event_types.OAI_PRESET_CHANGED_BEFORE, strip);
-    on(event_types.OAI_PRESET_CHANGED_AFTER, () => setTimeout(renderList, 0));
-    on(event_types.CHAT_CHANGED, () => setTimeout(renderList, 0));
+    on(event_types.OAI_PRESET_CHANGED_AFTER, () => {
+        strip(); // 찌꺼기가 저장된 프리셋을 불러온 경우 대비
+        setTimeout(renderList, 0);
+    });
+    on(event_types.CHAT_CHANGED, () => {
+        strip();
+        setTimeout(renderList, 0);
+    });
 });

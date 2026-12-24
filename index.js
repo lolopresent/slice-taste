@@ -81,6 +81,107 @@ function newItem() {
     };
 }
 
+/* ---------- 백업 ---------- */
+
+const COPY_KEY = 'jogak_prom_copy';
+const packed = () => ({ type: 'jogak-prom', saved: new Date().toISOString(), items: S().items, placements: S().placements });
+
+// 이 브라우저에도 한 부 남긴다. 조각이 0개일 때는 덮어쓰지 않아서, 다 날아가도 되살릴 수 있다
+function keepCopy() {
+    if (!S().items.some((it) => it.text.trim())) return;
+    try {
+        localStorage.setItem(COPY_KEY, JSON.stringify(packed()));
+    } catch { /* 저장 공간이 없으면 넘어간다 */ }
+}
+
+function readCopy() {
+    try {
+        const copy = JSON.parse(localStorage.getItem(COPY_KEY));
+        return copy?.items?.length ? copy : null;
+    } catch {
+        return null;
+    }
+}
+
+function saveBackup() {
+    if (!S().items.length) return void toastr.info('백업할 조각이 없어요.', '🧩 조각 프롬 퍼즐');
+    const url = URL.createObjectURL(new Blob([JSON.stringify(packed(), null, 2)], { type: 'application/json' }));
+    const now = new Date();
+    const day = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((n) => String(n).padStart(2, '0')).join('-');
+    const a = Object.assign(document.createElement('a'), { href: url, download: `조각 프롬 백업 ${day}.json` });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+// 지금 있는 조각은 건드리지 않고, 없는 조각만 더한다
+function mergeBackup(data) {
+    const isObject = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+    if (data?.type !== 'jogak-prom' || !Array.isArray(data.items)) throw new Error('조각 프롬 백업 파일이 아니에요.');
+    let added = 0;
+    let same = 0;
+    for (const raw of data.items) {
+        if (!isObject(raw) || typeof raw.text !== 'string') continue;
+        const name = String(raw.name ?? '');
+        if (S().items.some((it) => it.name === name && it.text === raw.text)) {
+            same++;
+            continue;
+        }
+        const it = { ...newItem(), name, text: raw.text, enabled: !!raw.enabled, collapsed: true };
+        const oldId = String(raw.id ?? '');
+        if (/^[\w-]{1,40}$/.test(oldId) && !S().items.some((x) => x.id === oldId)) it.id = oldId;
+        if (['system', 'user', 'assistant'].includes(raw.role)) it.role = raw.role;
+        if (raw.auto) it.auto = true;
+        if (typeof raw.wish === 'string') it.wish = raw.wish;
+        if (Array.isArray(raw.presets) && raw.presets.length) it.presets = raw.presets.map(String);
+        for (const key of ['placement', 'autoPlacements', 'proposals']) if (isObject(raw[key])) it[key] = raw[key];
+        if (Array.isArray(raw.positionPresets)) it.positionPresets = raw.positionPresets.filter(isObject);
+        S().items.push(it);
+        for (const [preset, places] of Object.entries(isObject(data.placements) ? data.placements : {})) {
+            if (isObject(places) && Object.hasOwn(places, oldId) && isObject(places[oldId])) (S().placements[preset] ??= {})[it.id] = places[oldId];
+        }
+        added++;
+    }
+    if (added) {
+        saveSettingsDebounced();
+        renderList();
+        drawMenu();
+    }
+    toastr.success(added
+        ? `조각 ${added}개를 불러왔어요.${same ? ` 이미 있는 ${same}개는 건너뛰었어요.` : ''}`
+        : '이미 다 있는 조각이에요.', '🧩 조각 프롬 퍼즐');
+}
+
+// .txt는 파일 하나가 조각 하나. 한꺼번에 들어가지 않게 꺼진 채로 더한다
+function addTexts(texts) {
+    const fresh = texts.filter(({ text }) => !S().items.some((it) => it.text.trim() === text));
+    for (const { name, text } of fresh) S().items.push({ ...newItem(), name, text, enabled: false, collapsed: true });
+    if (fresh.length) {
+        saveSettingsDebounced();
+        renderList();
+        drawMenu();
+        toastr.success(`조각 ${fresh.length}개를 만들었어요. 쓸 것만 적용해 주세요.`, '🧩 조각 프롬 퍼즐');
+    } else toastr.info('이미 다 있는 조각이에요.', '🧩 조각 프롬 퍼즐');
+}
+
+async function loadFiles(files) {
+    const texts = [];
+    for (const file of files) {
+        try {
+            const text = (await file.text()).replace(/^\uFEFF/, '').trim();
+            const isJson = /\.json$/i.test(file.name);
+            if (isJson || /^\{[\s\S]*"type":\s*"jogak-prom"/.test(text)) mergeBackup(JSON.parse(text));
+            else if (!text) throw new Error('빈 파일이에요.');
+            else if (/[\uFFFD\0]/.test(text)) throw new Error('글자를 읽지 못했어요. UTF-8로 저장한 파일을 골라 주세요.');
+            else texts.push({ name: file.name.replace(/\.[^.]*$/, ''), text });
+        } catch (error) {
+            toastr.error(`${file.name}: ${error instanceof SyntaxError ? '조각 프롬 백업 파일이 아니에요.' : error.message}`, '🧩 조각 프롬 퍼즐', { escapeHtml: true });
+        }
+    }
+    if (texts.length) addTexts(texts);
+}
+
 // 자리 정하는 순서: AI가 찾은 자리 > 이 프롬프트에서 정한 자리 > 마지막으로 정한 자리 > 맨 끝
 function foundPlacement(it) {
     return Object.hasOwn(it.autoPlacements ?? {}, currentPreset()) ? it.autoPlacements[currentPreset()] : null;
@@ -319,6 +420,7 @@ const wrap = (html) => html.split('\n').map((l) => l.split('¦').map((x) => `<sp
 const HELP = [
     ['조각 넣기', '조각 프롬 추가를 누르고¦이름과 내용을 적으면 켜져요.\n버튼을 누를 때마다¦적용됨과 미적용이 바뀌어요.'],
     ['명당 찾기', '조각을 펼쳐서¦AI가 자리 찾기를 고르고 찾아요.\n마음에 들면¦이 자리에 적용하기를 눌러요.'],
+    ['어떤 AI가 좋아요?', '자리 찾기는¦가벼운 모델이면 충분해요.\n겹침 검사는¦똑똑한 모델이 더 꼼꼼해요.\n둘을 따로 고를 수 있어요.'],
     ['프롬프트를 바꾸면', '적용된 조각은¦알아서 따라 들어가요.\n명당을 찾아 본 조각은¦새 프롬프트의 명당도 찾아가요.\n자리는¦프롬프트마다 따로 기억해요.'],
     ['한 프롬프트에서만 쓰기', '맨 위의 연결 저장을 누르면¦지금 프롬프트에서만 들어가요.\n다른 프롬프트에서 연결하기를 누르면¦두 곳 다 들어가요.\n연결 풀기를 누르면¦다시 어디서든 들어가요.'],
     ['순서 바꾸기, 지우기', '왼쪽 점을 끌면¦순서가 바뀌어요.\n조각을 꾹 누르면¦여러 개를 골라 지울 수 있어요.'],
@@ -333,8 +435,11 @@ function modelPill(label) {
 // 모델 이름 뒤에 붙는 '이/가' (sonnet이, chat이, flash가, pro가)
 const josa = (name) => (/(net|chat|ok|[lmn]|ng|[013678])$/i.test(String(name).trim()) ? '이' : '가');
 
-function finderLabel() {
-    const profile = finderProfiles().find((p) => p.id === S().finder);
+// 겹침 검사 AI를 따로 안 골랐으면 자리 찾기 AI를 같이 쓴다
+const checkerId = () => S().checker ?? S().finder ?? '';
+
+function finderLabel(id = S().finder) {
+    const profile = finderProfiles().find((p) => p.id === id);
     return (profile ? profile.model || profile.name : chatModel()) || '채팅과 같은 연결';
 }
 
@@ -370,8 +475,8 @@ function presetTokens() {
     return tokenMemo.text;
 }
 
-async function askFinder(user, system = FINDER_PROMPT) {
-    const profile = finderProfiles().find((p) => p.id === S().finder);
+async function askFinder(user, system = FINDER_PROMPT, id = S().finder) {
+    const profile = finderProfiles().find((p) => p.id === id);
     if (!profile) return generateRaw({ prompt: user, systemPrompt: system, trimNames: false });
     const extra = {};
     if (/vertex|makersuite|google/i.test(profile.api)) {
@@ -510,7 +615,7 @@ async function runReview() {
     const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX)).map((e) => ({ ...e }));
     if (!items.length || !order.length || review.state === 'busy') return;
     const names = order.map((e) => promptName(e.identifier));
-    review = { state: 'busy', by: finderLabel() };
+    review = { state: 'busy', by: finderLabel(checkerId()) };
     drawReview();
     try {
         const snippets = items.map((it, i) => JSON.stringify({ snippet: i + 1, name: it.name, text: it.text.slice(0, 8000) }));
@@ -518,6 +623,7 @@ async function runReview() {
         const reply = String(await askFinder(
             maskMacros(`SNIPPETS\n${snippets.join('\n')}\n\nPROMPT LIST\n${rows.join('\n')}\n\nPROMPT CONTENTS\n${presetContents(order)}`),
             CHECK_PROMPT,
+            checkerId(),
         ) ?? '').replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '');
         const list = JSON.parse(reply.slice(reply.indexOf('{'), reply.lastIndexOf('}') + 1)).issues;
         if (!Array.isArray(list)) throw new SyntaxError('no issues');
@@ -536,7 +642,7 @@ async function runReview() {
                 tip: String(x.tip ?? '').slice(0, 200),
             };
         }).filter(Boolean);
-        review = { state: 'done', issues, count: items.length, by: finderLabel(), preset: currentPreset() };
+        review = { state: 'done', issues, count: items.length, by: finderLabel(checkerId()), preset: currentPreset() };
     } catch (error) {
         console.warn('[조각프롬] 겹침 검사 실패', error);
         review = { state: 'error', text: error instanceof SyntaxError ? 'AI 답을 읽지 못했어요' : errorText(error) };
@@ -547,7 +653,7 @@ async function runReview() {
 function finderOptions() {
     const model = chatModel();
     return `<option value="">채팅과 같은 연결${model ? ` · ${esc(model)}` : ''}</option>` + finderProfiles().map((p) =>
-        `<option value="${esc(p.id)}" ${p.id === S().finder ? 'selected' : ''}>${esc(profileLabel(p))}</option>`).join('');
+        `<option value="${esc(p.id)}" ${p.id === checkerId() ? 'selected' : ''}>${esc(profileLabel(p))}</option>`).join('');
 }
 
 function drawReview() {
@@ -577,7 +683,7 @@ function drawReview() {
     }
     $box.html(`
         <div class="jg-label">${wrap('켜 둔 조각끼리, 그리고 지금 프롬프트와¦겹치거나 반대되는 걸 찾아요')}</div>
-        <label class="jg-field"><span class="jg-label">검사할 AI</span><select class="text_pole jg-finder">${finderOptions()}</select></label>
+        <label class="jg-field"><span class="jg-label">검사할 AI (똑똑한 모델이 좋아요)</span><select class="text_pole jg-checker">${finderOptions()}</select></label>
         ${body}
         <button type="button" class="jg-btn primary" id="jogak_review_run" ${busy || !count ? 'disabled' : ''}>${count ? `${review.state === 'done' ? '다시 검사하기' : '검사하기'} (조각 ${count}개, ${presetTokens()})` : '켜 둔 조각이 없어요'}</button>`);
 }
@@ -829,9 +935,14 @@ function injectStyle() {
         #jogak_panel #jogak_add{display:flex;align-items:center;justify-content:center;gap:7px;width:100%;min-height:46px;border-radius:14px;border:1px solid transparent;background:var(--jg-sea);color:var(--jg-on-sea);font-size:15px;box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 4px 12px rgba(112,88,44,.24)}
         :is(#jogak_panel,#jogak_quick){word-break:keep-all;overflow-wrap:break-word;text-wrap:pretty}
         :is(#jogak_panel,#jogak_quick) :is(textarea,input,select){word-break:normal}
-        .jg-help summary{display:flex;align-items:center;gap:7px;min-height:40px;padding:0 4px;font-size:13px;color:var(--jg-sub);cursor:pointer;list-style:none}
-        .jg-help summary::-webkit-details-marker{display:none}
+        .jg-more{display:flex;justify-content:center;gap:4px}
+        #jogak_panel .jg-more button{display:inline-flex;align-items:center;gap:6px;min-height:38px;margin:0;padding:0 14px;border:0;border-radius:999px;background:transparent;color:var(--jg-sub);font:inherit;font-size:13px;cursor:pointer}
+        #jogak_panel .jg-more button[aria-expanded=true]{background:var(--jg-well);color:var(--jg-ink);font-weight:600}
+        .jg-help-body[hidden]{display:none}
         .jg-help-body{display:flex;flex-direction:column;gap:13px;padding:14px;border-radius:14px;background:var(--jg-well);font-size:13px;line-height:1.55}
+        .jg-backup{display:flex;gap:8px}
+        #jogak_panel .jg-backup .jg-btn{flex:1 1 0;min-height:42px;padding:0 8px}
+        #jogak_list [data-rescue]{width:100%;min-height:44px;margin-top:8px}
         .jg-help-body p{margin:2px 0 0;color:var(--jg-sub)}
         .jg-ph{display:inline-block;max-width:100%}
         #jogak_version{margin-left:8px;font-size:12px;font-weight:400;opacity:.6}
@@ -1006,7 +1117,7 @@ function autoHtml(it, order) {
     const model = chatModel();
     return `
                 <label class="jg-field full">
-                    <span class="jg-label">프롬프트를 읽고 자리를 찾아 줄 AI</span>
+                    <span class="jg-label">자리를 찾아 줄 AI (가벼운 모델이면 돼요)</span>
                     <select class="text_pole jg-finder"><option value="">채팅과 같은 연결${model ? ` · ${esc(model)}` : ''}</option>${options}</select>
                 </label>
                 ${profiles.length ? '' : '<div class="jg-note">' + wrap('다른 AI를 쓰려면¦실리의 API 연결 화면에서¦연결 프로필을 저장해 주세요.\n저장하면 여기에 나와요.') + '</div>'}
@@ -1182,7 +1293,8 @@ function renderList() {
     $('#jogak_list').html(
         items.length
             ? items.map(itemHtml).join('')
-            : '<div class="jg-empty">아직 조각프롬이 없어요.<br>아래 “조각 프롬 추가”를 눌러 보세요.</div>',
+            : '<div class="jg-empty">아직 조각프롬이 없어요.<br>아래 “조각 프롬 추가”를 눌러 보세요.</div>'
+                + (readCopy() ? `<button type="button" class="jg-btn primary" data-rescue><i class="fa-solid fa-rotate-left"></i> 전에 있던 조각 ${readCopy().items.length}개 되살리기</button>` : ''),
     );
     drawFold();
     drawChecks();
@@ -1405,10 +1517,19 @@ function buildUI() {
                     <div class="jg-last" id="jogak_last"></div>
                     <div id="jogak_list"></div>
                     <div class="jg-btn primary" id="jogak_add"><i class="fa-solid fa-plus"></i> 조각 프롬 추가</div>
-                    <details class="jg-help">
-                        <summary><i class="fa-solid fa-circle-question"></i> 사용법</summary>
-                        <div class="jg-help-body">${HELP.map(([t, d]) => `<div><b>${t}</b><p>${wrap(d)}</p></div>`).join('')}</div>
-                    </details>
+                    <div class="jg-more">
+                        <button type="button" data-more="help" aria-expanded="false"><i class="fa-solid fa-circle-question"></i> 사용법</button>
+                        <button type="button" data-more="backup" aria-expanded="false"><i class="fa-solid fa-box-archive"></i> 백업</button>
+                    </div>
+                    <div class="jg-help-body" data-more-body="help" hidden>${HELP.map(([t, d]) => `<div><b>${t}</b><p>${wrap(d)}</p></div>`).join('')}</div>
+                    <div class="jg-help-body" data-more-body="backup" hidden>
+                        <p>${wrap('조각을 파일(.json) 하나로¦내려받아요.\n불러오면¦지금 있는 조각은 그대로 두고¦없는 것만 더해요.\n메모장 파일(.txt)도¦조각으로 불러올 수 있어요.')}</p>
+                        <div class="jg-backup">
+                            <button type="button" class="jg-btn" id="jogak_backup"><i class="fa-solid fa-download"></i> 파일로 저장</button>
+                            <button type="button" class="jg-btn" id="jogak_restore"><i class="fa-solid fa-upload"></i> 불러오기</button>
+                            <input type="file" id="jogak_restore_file" accept=".json,.txt,application/json,text/plain" multiple hidden>
+                        </div>
+                    </div>
                     <div class="jg-mode"><span class="jg-label">밝기</span><div class="jg-seg"><button type="button" data-mode="auto">자동</button><button type="button" data-mode="light">밝게</button><button type="button" data-mode="dark">어둡게</button></div></div>
                 </div>
             </div>
@@ -1469,6 +1590,17 @@ function buildUI() {
     });
     applyMode();
     on(event_types.SETTINGS_UPDATED, applyMode);
+    on(event_types.SETTINGS_UPDATED, keepCopy);
+    keepCopy();
+    $('.jg-more').on('click', 'button', function () {
+        const open = this.getAttribute('aria-expanded') !== 'true' && this.dataset.more;
+        $('.jg-more button').each((_, el) => el.setAttribute('aria-expanded', String(el.dataset.more === open)));
+        $('[data-more-body]').each((_, el) => { el.hidden = el.dataset.moreBody !== open; });
+    });
+    $('#jogak_backup').on('click', saveBackup);
+    $('#jogak_restore').on('click', () => $('#jogak_restore_file').val('').trigger('click'));
+    $('#jogak_restore_file').on('change', function () { if (this.files.length) loadFiles([...this.files]); });
+    $('#jogak_list').on('click', '[data-rescue]', () => mergeBackup(readCopy()));
 
     $('#jogak_fold').on('click', () => {
         const close = !S().items.every((it) => it.collapsed);
@@ -1578,6 +1710,10 @@ function buildUI() {
         if (it?.enabled) setEnabled(it, false);
     });
 
+    $('#jogak_panel').on('change', '.jg-checker', function () {
+        S().checker = this.value;
+        saveSettingsDebounced();
+    });
     $('#jogak_panel').on('change', '.jg-finder', function () {
         S().finder = this.value;
         $('.jg-finder').val(this.value);

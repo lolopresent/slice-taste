@@ -775,11 +775,20 @@ function nearbyHtml(it, title = '') {
 
 const checks = new Map();
 let lastCheck = '';
-let lastMissed = '';
+let missToast;
 
 // 매크로는 보낼 때 다른 글로 바뀌므로, 매크로를 뺀 나머지 글이 다 있는지 본다
 function piecesOf(text) {
-    return text.split(/\{\{[\s\S]*?\}\}|<(?:USER|BOT|CHAR)>/i)
+    const CUT = '\u0000';
+    let rest = text.replace(/<%[\s\S]*?%>/g, CUT);
+    // 조건에 따라 빠질 수 있는 {{if}}…{{/if}} 같은 묶음은 안쪽 글까지 뺀다
+    rest = rest.replace(/\{\{\s*#?(\w+)(?:(?!\}\})[\s\S])*\}\}[\s\S]*?\{\{\s*\/\1\s*\}\}/g, CUT);
+    // 매크로 안에 매크로가 들어 있으면 안쪽부터 뺀다
+    for (let before; before !== rest;) {
+        before = rest;
+        rest = rest.replace(/\{\{(?:(?!\{\{|\}\})[\s\S])*\}\}/g, CUT);
+    }
+    return rest.split(/\u0000|<(?:USER|BOT|CHAR|GROUP|CHARIFNOTGROUP)>/i)
         .map((x) => x.replace(/\s+/g, ' ').trim())
         .filter((x) => x.length > 1);
 }
@@ -809,16 +818,22 @@ function verify(chat) {
     finishCheck(items.length, missed);
 }
 
+const missedItems = () => activeItems().filter((it) => checks.get(it.id)?.state === 'miss');
+
 function finishCheck(total, missed) {
     const time = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
     lastCheck = total
         ? `<i class="fa-solid ${missed ? 'fa-triangle-exclamation' : 'fa-circle-check'}"></i> <span class="jg-ph">방금 받은 답변(${time})에</span> ${missed ? `${total}개 중 ${missed}개가 못 들어갔어요` : `${total}개 모두 잘 들어갔어요`}`
         : '';
-    // 같은 이유로 답변마다 알림이 뜨지 않게, 빠진 조각프롬이 달라졌을 때만 알린다
-    const missedIds = [...checks].filter(([, c]) => c.state === 'miss').map(([id]) => id).join();
-    const news = missedIds !== lastMissed;
-    lastMissed = missedIds;
-    if (missed && news) toastr.warning(`조각 프롬 ${missed}개가 이번 답변에 안 들어갔어요. 확장 설정에서 이유를 볼 수 있어요.`, '🧩 조각 프롬 퍼즐');
+    // 빠진 조각이 있을 때만, 어떤 조각인지 이름까지 알린다
+    if (missToast) toastr.clear(missToast);
+    missToast = undefined;
+    if (missed) {
+        const names = missedItems().map((it) => `“${it.name || '이름 없음'}”`);
+        const who = names.length > 3 ? `${names.slice(0, 3).join(', ')} 외 ${names.length - 3}개` : names.join(', ');
+        missToast = toastr.warning(`이번 답변에 안 들어간 조각이 있어요: ${who}`, '🧩 조각 프롬 퍼즐', { escapeHtml: true, timeOut: 6000 });
+    }
+    drawMenu();
     drawChecks();
 }
 
@@ -1940,7 +1955,8 @@ function setEnabled(it, enabled) {
 
 function drawMenu() {
     const on = activeItems().length;
-    setText(document.querySelector('#jogak_menu span'), S().off ? '조각 프롬 퍼즐 (전체 꺼짐)' : `조각 프롬 퍼즐 (${on}개 적용됨)`);
+    const missed = missedItems().length;
+    setText(document.querySelector('#jogak_menu span'), S().off ? '조각 프롬 퍼즐 (전체 꺼짐)' : `조각 프롬 퍼즐 (${missed ? `${on}개 중 ${missed}개 빠짐` : `${on}개 적용됨`})`);
     $('#jogak_all_off').toggle(!!S().off);
     if (review.state !== 'busy') drawReview();
 }
@@ -2122,9 +2138,25 @@ jQuery(() => {
     });
     on(event_types.CHAT_COMPLETION_PROMPT_READY, (data) => {
         strip();
-        if (mine && !data?.dryRun && Array.isArray(data?.chat)) verify(data.chat);
+        if (mine && !data?.dryRun && Array.isArray(data?.chat)) {
+            // 다른 확장이 그 뒤에 내용을 바꿀 수 있어서, AI에게 보내기 바로 직전의 글로 확인한다
+            if (sendEvent) {
+                waiting = true;
+                eventSource.makeLast?.(sendEvent, checkSent);
+            } else verify(data.chat);
+        }
         mine = false;
     });
+    const sendEvent = event_types.CHAT_COMPLETION_SETTINGS_READY;
+    let waiting = false;
+    // 요약·번역처럼 뒤에서 따로 보내는 요청(quiet)은 건너뛴다
+    const checkSent = (data) => {
+        if (!waiting || data?.type === 'quiet' || !Array.isArray(data?.messages)) return;
+        waiting = false;
+        verify(data.messages);
+    };
+    on(sendEvent, checkSent);
+    on(event_types.GENERATION_STOPPED, () => { waiting = false; });
     on(event_types.GENERATION_ENDED, strip);
     on(event_types.GENERATION_STOPPED, strip);
     on(event_types.OAI_PRESET_CHANGED_BEFORE, strip);

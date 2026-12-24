@@ -68,39 +68,32 @@ function newItem() {
     };
 }
 
-// 상시 적용: 직접 정하면 위치 하나(it.placement)를 모든 프리셋이 같이 쓰고,
-// AI가 찾으면 프리셋마다 찾은 자리(it.autoPlacements)를 쓴다
+// 자리 정하는 순서: AI가 찾은 자리 > 이 프리셋에서 정한 자리 > 마지막으로 정한 자리 > 맨 끝
 function foundPlacement(it) {
     return Object.hasOwn(it.autoPlacements ?? {}, currentPreset()) ? it.autoPlacements[currentPreset()] : null;
 }
 
 function getPlacement(itemId) {
     const it = S().items.find((x) => x.id === itemId);
-    return (
-        (it?.always ? (it.auto && foundPlacement(it)) || it.placement : S().placements[currentPreset()]?.[itemId]) || {
-            anchor: END,
-            anchorName: '',
-            where: 'after',
-        }
-    );
+    return (it?.auto && foundPlacement(it))
+        || S().placements[currentPreset()]?.[itemId]
+        || it?.placement
+        || { anchor: END, anchorName: '', where: 'after' };
 }
 
 function setPlacement(itemId, patch) {
     const it = S().items.find((x) => x.id === itemId);
-    if (it?.always) {
-        it.placement = { ...getPlacement(itemId), ...patch };
-        return;
-    }
     const preset = currentPreset();
-    const cur = getPlacement(itemId);
+    const next = { ...getPlacement(itemId), ...patch };
     const placements = Object.hasOwn(S().placements, preset) ? S().placements[preset] : {};
-    S().placements = { ...S().placements, [preset]: { ...placements, [itemId]: { ...cur, ...patch } } };
+    S().placements = { ...S().placements, [preset]: { ...placements, [itemId]: next } };
+    if (it) it.placement = next; // 자리를 안 정한 다른 프리셋에서도 이 자리를 쓴다
 }
 
 /* ---------- 순서 계산 ---------- */
 
 function activeItems() {
-    return S().items.filter((it) => it.enabled && it.text.trim());
+    return S().off ? [] : S().items.filter((it) => it.enabled && it.text.trim());
 }
 
 function resolveAnchorId(out, pl) {
@@ -121,16 +114,10 @@ function buildList(list, items) {
     const groups = new Map();
     const inserted = [];
     const anchors = new Map();
-    const skipped = [];
     for (const it of items) {
         const pl = getPlacement(it.id);
-        let anchorId = resolveAnchorId(out, pl);
-        // 상시 적용은 기준 항목이 없는 프리셋에서도 빠지지 않고 맨 끝에 들어간다
-        if (anchorId === null && it.always) anchorId = END;
-        if (anchorId === null) {
-            skipped.push(it);
-            continue;
-        }
+        // 기준 항목이 없는 프리셋에서도 빠지지 않고 맨 끝에 들어간다
+        const anchorId = resolveAnchorId(out, pl) ?? END;
         inserted.push(it);
         anchors.set(it.id, anchorId);
         const where = anchorId === START || anchorId === END ? 'after' : pl.where;
@@ -153,7 +140,7 @@ function buildList(list, items) {
         }
         out.splice(idx, 0, ...ids.map((id) => ({ identifier: PREFIX + id, enabled: true })));
     }
-    return { order: out, inserted, skipped, anchors };
+    return { order: out, inserted, anchors };
 }
 
 /* ---------- 주입 / 제거 (메모리 상에서만, 프리셋 파일은 건드리지 않음) ---------- */
@@ -183,7 +170,7 @@ function inject() {
 
     for (const it of built.inserted) {
         // 기준 항목이 채팅 중간(깊이)에 들어가는 프롬프트면 같은 깊이로 따라간다
-        const depth = it.always ? depthOf(built.anchors.get(it.id)) : null;
+        const depth = depthOf(built.anchors.get(it.id));
         oai_settings.prompts.push({
             identifier: PREFIX + it.id,
             name: it.name || '조각프롬',
@@ -381,7 +368,7 @@ function findForNewPreset() {
     findTimer = setTimeout(() => {
         const order = baseOrder();
         if (!order?.length || S().noAutoFind) return;
-        const items = S().items.filter((it) => it.enabled && it.always && it.auto
+        const items = S().items.filter((it) => it.enabled && it.auto
             && Object.keys(it.autoPlacements ?? {}).length
             && (!foundPlacement(it) || resolveAnchorId(order, foundPlacement(it)) === null));
         findPlaces(items);
@@ -404,8 +391,6 @@ function piecesOf(text) {
 function verify(chat) {
     const messages = chat.map((m) => (Array.isArray(m.content) ? m.content.map((c) => c?.text ?? '').join(' ') : String(m.content ?? '')).replace(/\s+/g, ' '));
     const items = activeItems();
-    const order = baseOrder();
-    const skipped = order?.length ? buildList(order, items).skipped : [];
     let missed = 0;
     checks.clear();
     for (const it of items) {
@@ -416,14 +401,12 @@ function verify(chat) {
         }
         const at = messages.findIndex((m) => pieces.every((x) => m.includes(x)));
         if (at >= 0) {
-            checks.set(it.id, { state: 'ok', text: `들어갔어요 · 보낸 메시지 ${messages.length}개 중 ${at + 1}번째` });
+            checks.set(it.id, { state: 'ok', text: '방금 받은 답변에 잘 들어갔어요' });
         } else {
             missed++;
             checks.set(it.id, {
                 state: 'miss',
-                text: skipped.includes(it)
-                    ? '안 들어갔어요 · 기준 항목이 이 프리셋에 없어요. 상시 적용을 켜면 빠지지 않아요'
-                    : '안 들어갔어요 · 컨텍스트가 꽉 찼거나 다른 확장이 내용을 바꿨을 수 있어요',
+                text: '방금 받은 답변에 못 들어갔어요. 채팅이 너무 길거나 다른 확장이 내용을 바꿨을 수 있어요',
             });
         }
     }
@@ -433,7 +416,7 @@ function verify(chat) {
 function finishCheck(total, missed) {
     const time = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
     lastCheck = total
-        ? `<i class="fa-solid ${missed ? 'fa-triangle-exclamation' : 'fa-circle-check'}"></i> 마지막 답변(${time}): ${total}개 중 ${total - missed}개 들어감`
+        ? `<i class="fa-solid ${missed ? 'fa-triangle-exclamation' : 'fa-circle-check'}"></i> 방금 받은 답변(${time})에 ${missed ? `${total}개 중 ${missed}개가 못 들어갔어요` : `${total}개 모두 잘 들어갔어요`}`
         : '';
     // 같은 이유로 답변마다 알림이 뜨지 않게, 빠진 조각프롬이 달라졌을 때만 알린다
     const missedIds = [...checks].filter(([, c]) => c.state === 'miss').map(([id]) => id).join();
@@ -450,7 +433,7 @@ function checkHtml(it) {
 }
 
 function drawChecks() {
-    $('#jogak_last').html(lastCheck || '아직 확인한 답변이 없어요. 답변을 하나 받으면 들어갔는지 알려 드려요.');
+    $('#jogak_last').html(lastCheck || '답변을 하나 받으면 조각들이 잘 들어갔는지 여기에 알려 드려요.');
     $('#jogak_list .jg-card').each((_, el) => {
         const it = S().items.find((x) => x.id === el.dataset.id);
         $(el).children('.jg-check').remove();
@@ -500,12 +483,9 @@ function injectStyle() {
         .jg-always-text b{font-size:13px;font-weight:600}
         .jg-always-text small{font-size:11px;opacity:.7;line-height:1.45}
         .jg-always.on{border-color:var(--SmartThemeQuoteColor,#4a90e2)}
-        .jg-badge{display:none;flex:none;padding:2px 8px;border-radius:999px;border:1px solid var(--SmartThemeQuoteColor,#4a90e2);font-size:11px;font-weight:600;white-space:nowrap}
-        .jg-card.always .jg-badge{display:inline-block}
-        .jg-card.off .jg-badge{opacity:.5}
         .jg-seg{grid-column:1 / -1;display:flex;gap:3px;padding:3px;border-radius:10px;background:rgba(128,128,128,.18)}
         .jg-seg button{flex:1;min-height:36px;margin:0;border:0;border-radius:8px;background:transparent;color:inherit;font:inherit;font-size:13px;opacity:.7;cursor:pointer}
-        .jg-seg button.on{opacity:1;font-weight:600;background:color-mix(in srgb,var(--SmartThemeQuoteColor,#4a90e2) 28%,transparent)}
+        .jg-seg button.on{opacity:1;font-weight:600;background:rgba(128,128,128,.3)}
         .jg-field input{width:100%;margin:0}
         .jg-spot{grid-column:1 / -1;display:flex;gap:10px;align-items:flex-start;padding:10px;border-radius:10px;background:rgba(128,128,128,.14);font-size:13px;line-height:1.5;word-break:keep-all;overflow-wrap:anywhere}
         .jg-spot i{margin-top:3px;opacity:.75}
@@ -513,9 +493,120 @@ function injectStyle() {
         .jg-find{grid-column:1 / -1;min-height:40px}
         .jg-note{grid-column:1 / -1;font-size:12px;line-height:1.5;opacity:.8;word-break:keep-all}
         .jg-last{font-size:12px;opacity:.8;line-height:1.5;word-break:keep-all}
+        #jogak_list{display:flex;flex-direction:column;gap:8px}
+        .jg-put{flex:none;display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:34px;margin:0;padding:0 14px;border:1px solid var(--SmartThemeBorderColor);border-radius:999px;background:transparent;color:inherit;font:inherit;font-size:13px;white-space:nowrap;cursor:pointer;opacity:.8}
+        .jg-put.on{opacity:1;font-weight:600;border-color:transparent;background:rgba(128,128,128,.3)}
+        .jg-put i{font-size:11px}
+        .jg-card.jg-collapsed .jg-del{display:none}
         .jg-check{display:flex;gap:7px;align-items:baseline;padding:0 12px 9px;font-size:12px;line-height:1.45;opacity:.85;word-break:keep-all}
         .jg-check.ok i,.jg-last .fa-circle-check{color:#3aa35a}
         .jg-check.miss i,.jg-last .fa-triangle-exclamation{color:#d98324}
+        #jogak_quick{box-sizing:border-box;width:min(420px,calc(100vw - 24px));max-width:none;max-height:min(70vh,560px);max-height:min(70dvh,560px);margin:auto auto calc(76px + env(safe-area-inset-bottom));padding:0;border:1px solid var(--SmartThemeBorderColor);border-radius:16px;overflow:hidden;color:var(--SmartThemeBodyColor);background:linear-gradient(var(--SmartThemeBlurTintColor,transparent),var(--SmartThemeBlurTintColor,transparent)),var(--jg-base,#fff);box-shadow:0 14px 48px rgba(0,0,0,.4)}
+        #jogak_quick[open]{display:flex;flex-direction:column}
+        #jogak_quick::backdrop{background:rgba(0,0,0,.35)}
+        .jgq-row{display:flex;align-items:center;gap:10px;min-height:48px;margin:0;padding:6px 16px;cursor:pointer}
+        .jgq-row>span:first-child{flex:1;min-width:0;overflow-wrap:anywhere;line-height:1.4}
+        .jgq-row small{display:block;font-size:11px;opacity:.65;font-weight:400}
+        .jgq-row .jg-switch{width:42px;height:25px}
+        .jgq-row .jg-slider::before{width:19px;height:19px}
+        .jgq-row .jg-switch input:checked + .jg-slider::before{transform:translateX(17px)}
+        .jgq-all{font-weight:600;border-bottom:1px solid var(--SmartThemeBorderColor);padding-top:10px;padding-bottom:10px}
+        .jgq-list{overflow-y:auto;overscroll-behavior:contain;padding:6px 0}
+        .jgq-item{padding:4px 12px 4px 6px}
+        .jgq-item + .jgq-item{border-top:1px solid var(--SmartThemeBorderColor)}
+        .jgq-head{display:flex;align-items:center;gap:8px;min-height:50px}
+        .jgq-open{flex:1;min-width:0;display:flex;align-items:center;gap:8px;min-height:46px;margin:0;padding:0 6px;border:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+        .jgq-open i{flex:none;width:18px;text-align:center;font-size:12px;opacity:.6;transition:transform .15s}
+        .jgq-item.open .jgq-open i{transform:rotate(90deg)}
+        .jgq-open span{min-width:0;overflow-wrap:anywhere;line-height:1.35}
+        .jgq-open small:empty{display:none!important}
+        .jgq-open small{display:block;font-size:11px;opacity:.65}
+        .jgq-body{display:none;flex-direction:column;gap:8px;padding:2px 0 10px 6px}
+        .jgq-item.open .jgq-body{display:flex}
+        .jgq-body input,.jgq-body textarea{width:100%;box-sizing:border-box;margin:0}
+        .jgq-body textarea{min-height:110px;resize:vertical}
+        .jgq-body .jg-btn{align-self:flex-end;flex:none}
+        .jgq-list.off{opacity:.4;pointer-events:none}
+        .jgq-foot{display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--SmartThemeBorderColor)}
+        .jgq-foot .jg-btn{min-height:42px}
+        /* ---------- 연보라 유리 디자인 (밝게 / 어둡게) ----------
+           넣은 조각 = 꽉 찬 유리, 안 넣은 조각 = 점선 빈자리.
+           기본은 거의 불투명하고, 흐림 효과가 실제로 되는 환경에서만 비치게 한다 */
+        :is(#jogak_panel,#jogak_quick){--jg-ink:#2e2842;--jg-sub:#5f5779;--jg-solid:#ffffff;--jg-sheet:radial-gradient(120% 60% at 0% 0%,#ffffff 0%,rgba(255,255,255,0) 60%),radial-gradient(110% 55% at 100% 35%,#d5c7f3 0%,rgba(213,199,243,0) 65%),radial-gradient(120% 50% at 10% 100%,#e2d6f8 0%,rgba(226,214,248,0) 70%),#ece6f9;--jg-sheet-clear:linear-gradient(150deg,rgba(255,255,255,.62),rgba(222,209,247,.5) 55%,rgba(240,234,252,.6));--jg-piece:linear-gradient(160deg,rgba(255,255,255,.82),rgba(255,255,255,.52));--jg-field:rgba(255,255,255,.78);--jg-line:rgba(92,70,150,.17);--jg-edge:rgba(255,255,255,.95);--jg-hole:rgba(92,70,150,.42);--jg-shine:rgba(255,255,255,1);--jg-drop:0 6px 18px rgba(92,70,150,.12);--jg-sea:linear-gradient(170deg,#d9ccf9,#bfa9ee);--jg-tone:#694eae;--jg-on-sea:#35245f;--jg-well:rgba(92,70,150,.09);--jg-ok:#694eae;--jg-warn:#9a5a06;color:var(--jg-ink);background:var(--jg-sheet);text-shadow:none;letter-spacing:normal;color-scheme:light}
+        :is(#jogak_panel,#jogak_quick)[data-jg-mode=dark]{--jg-ink:#eee9fa;--jg-sub:#b9afd2;--jg-solid:#2a2340;--jg-sheet:radial-gradient(120% 60% at 0% 0%,#43366b 0%,rgba(67,54,107,0) 60%),radial-gradient(110% 55% at 100% 40%,#372b5c 0%,rgba(55,43,92,0) 65%),#211b33;--jg-sheet-clear:linear-gradient(150deg,rgba(74,60,116,.66),rgba(33,27,51,.72) 60%,rgba(48,38,78,.68));--jg-piece:linear-gradient(160deg,rgba(255,255,255,.13),rgba(255,255,255,.055));--jg-field:rgba(16,11,30,.42);--jg-line:rgba(222,208,255,.16);--jg-edge:rgba(222,208,255,.2);--jg-hole:rgba(222,208,255,.38);--jg-shine:rgba(240,232,255,.24);--jg-drop:0 6px 18px rgba(8,4,20,.28);--jg-sea:linear-gradient(170deg,#d3c2f8,#b49ce9);--jg-tone:#cbb8f6;--jg-on-sea:#241a3d;--jg-well:rgba(222,208,255,.09);--jg-ok:#cbb8f6;--jg-warn:#f0b05a;color-scheme:dark}
+        #jogak_panel{margin:6px 0;padding:14px 12px;border:1px solid var(--jg-edge);border-radius:22px;box-shadow:inset 0 1px 0 var(--jg-shine)}
+        #jogak_quick{border:1px solid var(--jg-edge);border-radius:26px;box-shadow:0 18px 50px rgba(40,26,80,.34),inset 0 1px 0 var(--jg-shine)}
+        @supports ((backdrop-filter:blur(2px)) or (-webkit-backdrop-filter:blur(2px))){
+            body:not(.no-blur) #jogak_quick{background:var(--jg-sheet-clear);-webkit-backdrop-filter:blur(24px) saturate(1.6);backdrop-filter:blur(24px) saturate(1.6)}
+        }
+        @media (prefers-reduced-transparency:reduce){body:not(.no-blur) #jogak_quick{background:var(--jg-sheet)}}
+        #jogak_quick::backdrop{background:rgba(28,18,52,.32)}
+        :is(#jogak_panel,#jogak_quick) *{text-shadow:none}
+        :is(#jogak_panel,#jogak_quick) :is(button,input,textarea,select){font-family:inherit;text-transform:none}
+
+        /* 조각: 넣은 것은 꽉 찬 유리, 안 넣은 것은 빈자리 */
+        :is(#jogak_panel .jg-card,#jogak_quick .jgq-item){border:1px solid transparent;border-radius:14px;background:var(--jg-piece);border-color:var(--jg-edge);box-shadow:var(--jg-drop),inset 0 1px 0 var(--jg-shine)}
+        :is(#jogak_panel .jg-card,#jogak_quick .jgq-item).off{border:1px dashed var(--jg-hole);background:transparent;box-shadow:none}
+        #jogak_quick .jgq-item + .jgq-item{border-top:1px solid var(--jg-edge)}
+        #jogak_quick .jgq-item.off + .jgq-item.off,#jogak_quick .jgq-item + .jgq-item.off{border-top:1px dashed var(--jg-hole)}
+        #jogak_panel .jg-card.off .jg-name{opacity:1}
+        #jogak_panel .jg-card.off .jg-name,#jogak_quick .jgq-item.off b{color:var(--jg-sub);font-weight:500}
+        :is(#jogak_panel,#jogak_quick) .jg-put{min-height:36px;padding:0 13px;border:1px dashed var(--jg-hole);background:transparent;color:var(--jg-ink);opacity:1;font-weight:500}
+        :is(#jogak_panel,#jogak_quick) .jg-put.on{border:1px solid transparent;background:var(--jg-sea);color:var(--jg-on-sea);font-weight:600;box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 4px 12px rgba(92,70,150,.24)}
+
+        /* 버튼과 입력칸 */
+        #jogak_panel .jg-toolbar{display:flex;flex-wrap:wrap;gap:4px}
+        #jogak_panel #jogak_add{flex:1 1 100%;min-height:46px;border-radius:14px;border:1px solid transparent;background:var(--jg-sea);color:var(--jg-on-sea);font-size:15px;box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 4px 12px rgba(92,70,150,.24)}
+        #jogak_panel .jg-toolbar:not(.jg-position-actions) .jg-btn:not(#jogak_add){flex:1 1 0;padding:7px 6px;border-color:transparent;background:transparent;color:var(--jg-sub);font-size:13px}
+        #jogak_panel .jg-position-actions{display:grid;gap:6px;grid-template-columns:repeat(auto-fit,minmax(84px,1fr))}
+        :is(#jogak_panel,#jogak_quick) .jg-btn{min-height:40px;box-sizing:border-box;border:1px solid var(--jg-line);border-radius:10px;background:var(--jg-piece);color:var(--jg-ink)}
+        :is(#jogak_panel,#jogak_quick) .jg-btn.primary{border-color:var(--jg-tone);background:transparent;color:var(--jg-tone);font-weight:600}
+        :is(#jogak_panel,#jogak_quick) .text_pole{border:1px solid var(--jg-line);border-radius:8px;background-color:var(--jg-field);color:var(--jg-ink)}
+        :is(#jogak_panel,#jogak_quick) .text_pole::placeholder{color:var(--jg-sub);opacity:1}
+        #jogak_panel select.text_pole option{background:var(--jg-solid);color:var(--jg-ink)}
+        :is(#jogak_panel,#jogak_quick) .jg-slider{background:var(--jg-hole)}
+        :is(#jogak_panel,#jogak_quick) .jg-slider::before{background:#fff}
+        :is(#jogak_panel,#jogak_quick) .jg-switch input:checked + .jg-slider{background:#8f76d3}
+        :is(#jogak_panel,#jogak_quick)[data-jg-mode=dark] .jg-switch input:checked + .jg-slider{background:var(--jg-sea)}
+        :is(#jogak_panel,#jogak_quick)[data-jg-mode=dark] .jg-switch input:checked + .jg-slider::before{background:var(--jg-on-sea)}
+        :is(#jogak_panel,#jogak_quick) :is(.jg-switch input:focus-visible + .jg-slider,button:focus-visible){outline:2px solid var(--jg-tone);outline-offset:2px}
+        #jogak_panel .jg-seg{border-radius:10px;background:var(--jg-well)}
+        #jogak_panel .jg-seg button{border-radius:8px;color:var(--jg-sub);opacity:1}
+        #jogak_panel .jg-seg button.on{background:var(--jg-piece);color:var(--jg-ink);box-shadow:0 1px 3px rgba(40,26,80,.16)}
+
+        /* 안내와 상태 */
+        #jogak_panel .jg-pill{border-color:var(--jg-line);background:var(--jg-piece)}
+        #jogak_panel .jg-always,#jogak_panel .jg-always.on{border:0;border-radius:10px;background:var(--jg-well)}
+        #jogak_panel .jg-spot{border-radius:10px;background:var(--jg-well)}
+        #jogak_panel .jg-spot>i{color:var(--jg-tone);opacity:1}
+        #jogak_panel .jg-preview{border-color:var(--jg-line);border-radius:10px;background:var(--jg-field)}
+        #jogak_panel .jg-preview .ins{background:var(--jg-sea);color:var(--jg-on-sea)}
+        :is(#jogak_panel,#jogak_quick) .jg-empty{border-color:var(--jg-hole);opacity:1}
+        #jogak_panel :is(.jg-meta,.jg-label,.jg-note,.jg-last,.jg-check,.jg-always-text small,.jg-spot small),#jogak_quick small{color:var(--jg-sub);opacity:1}
+        #jogak_panel :is(.jg-check.ok i,.jg-last .fa-circle-check){color:var(--jg-ok)}
+        #jogak_panel :is(.jg-check.miss i,.jg-last .fa-triangle-exclamation){color:var(--jg-warn)}
+        #jogak_panel .jg-mode{display:flex;align-items:center;gap:10px;padding:2px 4px 0}
+        /* 이름칸은 제목처럼: 누를 때만 입력칸으로 보인다 */
+        #jogak_panel .jg-card-head{padding:9px 10px;min-height:54px;box-sizing:border-box}
+        #jogak_panel .jg-name{border-color:transparent;background-color:transparent;padding:7px 6px;font-size:1.02em;text-overflow:ellipsis}
+        #jogak_panel .jg-name:focus{border-color:var(--jg-line);background-color:var(--jg-field)}
+        #jogak_panel .jg-check{padding:0 14px 11px 40px;margin-top:-6px}
+        #jogak_panel .jg-card-body{padding:0 12px 12px;gap:10px}
+        #jogak_panel .jg-grid{gap:10px}
+        #jogak_panel .jg-field{gap:5px}
+        #jogak_panel .jg-field .text_pole{min-height:42px;padding:8px 11px}
+        #jogak_panel .jg-card-body textarea{padding:11px 12px;line-height:1.6}
+        #jogak_panel .jg-always,#jogak_panel .jg-spot{padding:12px 13px}
+        #jogak_panel .jg-mode .jg-seg{flex:1}
+        #jogak_panel .jg-mode .jg-seg button{min-height:34px}
+        #jogak_quick .jgq-all{border-bottom:0;padding:16px 18px 8px}
+        #jogak_quick .jgq-list{display:flex;flex-direction:column;gap:7px;padding:4px 12px 12px}
+        #jogak_quick .jgq-list>*{flex:none}
+        #jogak_quick .jgq-foot{border-top:1px solid var(--jg-line)}
+        #jogak_quick .jgq-foot .jg-btn{flex:1}
+        #jogak_quick .jgq-foot .jg-btn.primary{background:var(--jg-solid)}
+        @media (max-width:360px){#jogak_panel{padding:12px 8px}#jogak_panel .jg-grid{grid-template-columns:1fr}#jogak_panel .jg-card-head{gap:6px;padding:8px}:is(#jogak_panel,#jogak_quick) .jg-put{padding:0 10px}}
+        @media (prefers-reduced-motion:reduce){:is(#jogak_panel,#jogak_quick) *{transition:none!important}}
         .jg-empty{text-align:center;opacity:.65;font-size:13px;padding:16px;border:1px dashed var(--SmartThemeBorderColor);border-radius:12px}
         .jg-preview{display:none;font-family:monospace;font-size:12px;border:1px solid var(--SmartThemeBorderColor);border-radius:10px;padding:8px;max-height:260px;overflow:auto;background:rgba(0,0,0,.25)}
         .jg-preview div{padding:1px 6px;border-radius:4px;white-space:nowrap}
@@ -595,6 +686,11 @@ function redrawCard(it) {
     if ($card.length) $card.replaceWith($(itemHtml(it).trim()));
 }
 
+// 접어도 보이는 알약 버튼
+function putHtml(it) {
+    return `<button type="button" class="jg-put ${it.enabled ? 'on' : ''}" aria-pressed="${!!it.enabled}">${it.enabled ? '<i class="fa-solid fa-check"></i>넣는 중' : '<i class="fa-solid fa-plus"></i>넣기'}</button>`;
+}
+
 function itemHtml(it) {
     const pl = getPlacement(it.id);
     const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX));
@@ -602,42 +698,26 @@ function itemHtml(it) {
     const whereDisabled = resolved === null || resolved === START || resolved === END;
     const roleOpt = (r) => `<option value="${r}" ${it.role === r ? 'selected' : ''}>${r}</option>`;
     const presets = it.positionPresets || [];
-    const auto = it.always && it.auto;
-    const missing = it.always && !it.auto && order.length > 0 && resolved === null;
+    const auto = !!it.auto;
+    const missing = !auto && order.length > 0 && resolved === null;
     const positionOptions = presets.map(({ name }, index) =>
         `<option value="${index}">${esc(name)}</option>`).join('');
     return `
-    <div class="jg-card ${it.collapsed ? 'jg-collapsed' : ''} ${it.enabled ? '' : 'off'} ${it.always ? 'always' : ''}" data-id="${it.id}">
+    <div class="jg-card ${it.collapsed ? 'jg-collapsed' : ''} ${it.enabled ? '' : 'off'}" data-id="${it.id}">
         <div class="jg-card-head">
             <div class="jg-chev" title="접기/펼치기"><i class="fa-solid fa-chevron-down"></i></div>
             <input type="text" class="text_pole jg-name" data-field="name" value="${esc(it.name)}" placeholder="이름">
-            <span class="jg-badge" title="어떤 프리셋이든 항상 들어가요">상시</span>
-            <label class="jg-switch" title="사용">
-                <input type="checkbox" data-field="enabled" ${it.enabled ? 'checked' : ''}>
-                <span class="jg-slider"></span>
-            </label>
+            ${putHtml(it)}
             <div class="jg-icon-btn jg-del" title="삭제"><i class="fa-solid fa-trash"></i></div>
         </div>
         ${checkHtml(it)}
         <div class="jg-card-body">
             <textarea class="text_pole" data-field="text" rows="5" placeholder="조각프롬 내용">${esc(it.text)}</textarea>
             <div class="jg-grid">
-                <label class="jg-always ${it.always ? 'on' : ''}">
-                    <span class="jg-always-text">
-                        <b>상시 적용</b>
-                        <small>${it.always
-        ? '프리셋을 바꿔도 빠지지 않고 항상 들어가요'
-        : '켜면 프리셋마다 위치를 다시 정하지 않아도 돼요'}</small>
-                    </span>
-                    <span class="jg-switch">
-                        <input type="checkbox" data-field="always" ${it.always ? 'checked' : ''}>
-                        <span class="jg-slider"></span>
-                    </span>
-                </label>
-                ${it.always ? `<div class="jg-seg">
+                <div class="jg-seg">
                     <button type="button" data-auto="1" class="${auto ? 'on' : ''}">AI가 자리 찾기</button>
                     <button type="button" data-auto="" class="${auto ? '' : 'on'}">직접 정하기</button>
-                </div>` : ''}
+                </div>
                 ${auto ? autoHtml(it, order) : ''}
                 <div class="jg-field ${auto ? 'full' : ''}">
                     <span class="jg-label">역할</span>
@@ -652,10 +732,10 @@ function itemHtml(it) {
                     </select>
                 </div>
                 <div class="jg-field full">
-                    <span class="jg-label">위치 기준 항목 (${it.always ? '모든 프리셋 공통' : '현재 프리셋'})</span>
+                    <span class="jg-label">위치 기준 항목</span>
                     <select class="text_pole" data-field="anchor" ${order.length ? '' : 'disabled'}>${anchorOptionsHtml(order, resolved)}</select>
                 </div>
-                ${missing ? `<div class="jg-note">이 프리셋에는 “${esc(pl.anchorName || '정해 둔 기준 항목')}”이 없어서 맨 끝에 넣어요. 다른 프리셋의 위치는 그대로예요.</div>` : ''}
+                ${missing ? `<div class="jg-note">이 프리셋에는 ${pl.anchorName ? `“${esc(pl.anchorName)}” 항목이` : '정해 둔 기준 항목이'} 없어서 맨 끝에 넣어요. 여기서 다시 고르면 이 프리셋에만 따로 기억해요.</div>` : ''}
                 <label class="jg-field full">
                     <span class="jg-label">저장한 위치 프리셋</span>
                     <select class="text_pole jg-position-preset">
@@ -682,8 +762,26 @@ function renderList() {
             ? items.map(itemHtml).join('')
             : '<div class="jg-empty">아직 조각프롬이 없어요.<br>위의 “추가” 버튼을 눌러보세요.</div>',
     );
+    drawFold();
     drawChecks();
+    drawMenu();
     refreshPreview();
+}
+
+function drawFold() {
+    const allClosed = S().items.length > 0 && S().items.every((it) => it.collapsed);
+    $('#jogak_fold').toggle(S().items.length > 1).find('span').text(allClosed ? '모두 펼치기' : '모두 접기');
+    $('#jogak_fold i').attr('class', `fa-solid ${allClosed ? 'fa-angles-down' : 'fa-angles-up'}`);
+}
+
+function removeItem(id) {
+    const idx = S().items.findIndex((x) => x.id === id);
+    if (idx < 0 || !confirm(`"${S().items[idx].name || '이름 없음'}" 조각프롬을 삭제할까요?`)) return false;
+    S().items.splice(idx, 1);
+    for (const preset of Object.keys(S().placements)) delete S().placements[preset][id];
+    saveSettingsDebounced();
+    renderList();
+    return true;
 }
 
 function refreshPreview() {
@@ -701,16 +799,14 @@ function previewHtml() {
             const n = String(i + 1).padStart(2, '\u00a0');
             if (String(e.identifier).startsWith(PREFIX)) {
                 const it = S().items.find((x) => PREFIX + x.id === e.identifier);
-                const depth = it?.always ? depthOf(built.anchors.get(it.id)) : null;
-                return `<div class="ins">${n}. ▶ ${esc(it?.name ?? '')}${it?.always ? ' (상시)' : ''}${depth ? ` · 깊이 ${depth.depth}` : ''}</div>`;
+                const depth = it ? depthOf(built.anchors.get(it.id)) : null;
+                return `<div class="ins">${n}. ▶ ${esc(it?.name ?? '')}${depth ? ` · 깊이 ${depth.depth}` : ''}</div>`;
             }
             const off = e.enabled === false;
             return `<div class="${off ? 'dim' : ''}">${n}. ${esc(promptName(e.identifier))}${off ? ' (꺼짐)' : ''}</div>`;
         })
         .join('');
-    const skipped = built.skipped.map((it) =>
-        `<div class="dim">${esc(it.name || '조각프롬')} · 기준 항목을 찾을 수 없어 건너뜀</div>`).join('');
-    return rows + skipped;
+    return rows;
 }
 
 function buildUI() {
@@ -723,16 +819,19 @@ function buildUI() {
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
             <div class="inline-drawer-content">
-                <div class="jg-wrap">
+                <div class="jg-wrap" id="jogak_panel">
                     <div class="jg-meta">Chat Completion 전용 · 현재 프리셋 <span class="jg-pill" id="jogak_preset_name"></span></div>
                     <div class="jg-toolbar">
                         <div class="jg-btn primary" id="jogak_add"><i class="fa-solid fa-plus"></i> 추가</div>
+                        <div class="jg-btn" id="jogak_fold"><i class="fa-solid fa-angles-up"></i> <span>모두 접기</span></div>
                         <div class="jg-btn" id="jogak_refresh"><i class="fa-solid fa-rotate"></i> 새로고침</div>
                         <div class="jg-btn" id="jogak_preview"><i class="fa-solid fa-list-ol"></i> 순서 미리보기</div>
                     </div>
                     <div class="jg-preview" id="jogak_preview_out"></div>
+                    <div class="jg-note" id="jogak_all_off">지금은 전체가 꺼져 있어서 아무것도 안 들어가요. 채팅창 마법봉 메뉴의 “조각 프롬”에서 켤 수 있어요.</div>
                     <div class="jg-last" id="jogak_last"></div>
                     <div id="jogak_list"></div>
+                    <div class="jg-mode"><span class="jg-label">밝기</span><div class="jg-seg"><button type="button" data-mode="auto">자동</button><button type="button" data-mode="light">밝게</button><button type="button" data-mode="dark">어둡게</button></div></div>
                 </div>
             </div>
         </div>
@@ -740,7 +839,10 @@ function buildUI() {
     $('#extensions_settings2').append(html);
     renderList();
 
-    $('#jogak_header').on('click', () => setTimeout(renderList, 0));
+    $('#jogak_header').on('click', () => setTimeout(() => {
+        applyMode();
+        renderList();
+    }, 0));
     $('#jogak_refresh').on('click', renderList);
 
     $('#jogak_preview').on('click', () => {
@@ -761,6 +863,26 @@ function buildUI() {
         renderList();
     });
 
+    $('.jg-mode').on('click', 'button', function () {
+        S().mode = this.dataset.mode;
+        saveSettingsDebounced();
+        applyMode();
+    });
+    applyMode();
+    on(event_types.SETTINGS_UPDATED, applyMode);
+
+    $('#jogak_fold').on('click', () => {
+        const close = !S().items.every((it) => it.collapsed);
+        for (const it of S().items) it.collapsed = close;
+        saveSettingsDebounced();
+        renderList();
+    });
+
+    $('#jogak_list').on('click', '.jg-put', function () {
+        const it = S().items.find((x) => x.id === $(this).closest('.jg-card').attr('data-id'));
+        if (it) setEnabled(it, !it.enabled);
+    });
+
     $('#jogak_list').on('click', '.jg-chev', function () {
         const $card = $(this).closest('.jg-card');
         const it = S().items.find((x) => x.id === $card.attr('data-id'));
@@ -768,6 +890,7 @@ function buildUI() {
         it.collapsed = !it.collapsed;
         $card.toggleClass('jg-collapsed', it.collapsed);
         saveSettingsDebounced();
+        drawFold();
     });
 
     $('#jogak_list').on('input change', '[data-field]', function () {
@@ -777,19 +900,7 @@ function buildUI() {
         if (!it) return;
         const f = $(this).attr('data-field');
 
-        if (f === 'always') {
-            // 체크박스는 input과 change가 둘 다 오므로 한 번만 처리
-            if (!!it.always === this.checked) return;
-            // 처음 켤 때는 지금 보이는 위치를 그대로 이어받는다. 프리셋별 위치는 지우지 않아 끄면 되돌아온다
-            if (this.checked && !it.placement) it.placement = { ...getPlacement(id) };
-            it.always = this.checked;
-            const $updated = $(itemHtml(it).trim());
-            $card.replaceWith($updated);
-            $updated.find('[data-field="always"]').trigger('focus');
-        } else if (f === 'enabled') {
-            it.enabled = this.checked;
-            $card.toggleClass('off', !it.enabled);
-        } else if (f === 'anchor') {
+        if (f === 'anchor') {
             setPlacement(id, {
                 anchor: this.value,
                 anchorName: $(this).find(':selected').attr('data-name') || '',
@@ -808,6 +919,7 @@ function buildUI() {
         }
         saveSettingsDebounced();
         refreshPreview();
+        drawMenu();
     });
 
     $('#jogak_list').on('click', '[data-auto]', function () {
@@ -835,7 +947,7 @@ function buildUI() {
     $('#jogak_list').on('change', '.jg-scope', function () {
         S().finderNamesOnly = this.value === 'names';
         saveSettingsDebounced();
-        S().items.filter((it) => it.always && it.auto).forEach(redrawCard);
+        S().items.filter((it) => it.auto).forEach(redrawCard);
     });
 
     $('#jogak_list').on('click', '.jg-find', function () {
@@ -906,15 +1018,143 @@ function buildUI() {
     });
 
     $('#jogak_list').on('click', '.jg-del', function () {
-        const id = $(this).closest('.jg-card').attr('data-id');
-        const idx = S().items.findIndex((x) => x.id === id);
-        if (idx < 0) return;
-        if (!confirm(`"${S().items[idx].name || '이름 없음'}" 조각프롬을 삭제할까요?`)) return;
-        S().items.splice(idx, 1);
-        for (const preset of Object.keys(S().placements)) delete S().placements[preset][id];
+        removeItem($(this).closest('.jg-card').attr('data-id'));
+    });
+}
+
+/* ---------- 채팅창에서 바로 켜고 끄기 (마법봉 메뉴) ---------- */
+
+// 자동이면 실리 테마의 글자 밝기를 보고 맞춘다
+function applyMode() {
+    const mode = S().mode || 'auto';
+    const rgb = getComputedStyle(document.body).color.match(/[\d.]+/g)?.map(Number) ?? [0, 0, 0];
+    const dark = mode === 'dark' || (mode === 'auto' && (rgb[0] * 3 + rgb[1] * 6 + rgb[2]) / 10 > 140);
+    $('#jogak_panel, #jogak_quick').attr('data-jg-mode', dark ? 'dark' : 'light');
+    $('.jg-mode button').each((_, el) => $(el).toggleClass('on', el.dataset.mode === mode).attr('aria-pressed', String(el.dataset.mode === mode)));
+}
+
+function setEnabled(it, enabled) {
+    it.enabled = enabled;
+    saveSettingsDebounced();
+    redrawCard(it);
+    refreshPreview();
+    drawMenu();
+}
+
+function drawMenu() {
+    const on = activeItems().length;
+    $('#jogak_menu span').text(S().off ? '조각 프롬 (전체 꺼짐)' : `조각 프롬 (${on}개 켜짐)`);
+    $('#jogak_all_off').toggle(!!S().off);
+}
+
+function openQuick() {
+    document.getElementById('jogak_quick')?.remove();
+    const sw = (attr, checked) =>
+        `<span class="jg-switch"><input type="checkbox" ${attr} ${checked ? 'checked' : ''}><span class="jg-slider"></span></span>`;
+    const sub = (it) => {
+        if (!it.text.trim()) return '내용이 비어 있어서 안 들어가요';
+        const c = checks.get(it.id);
+        return c?.state === 'miss' ? '방금 받은 답변에 못 들어갔어요' : '';
+    };
+    const opened = new Set();
+    const rowHtml = (it) => `
+        <div class="jgq-item ${opened.has(it.id) ? 'open' : ''} ${it.enabled ? '' : 'off'}" data-id="${esc(it.id)}">
+            <div class="jgq-head">
+                <button type="button" class="jgq-open" aria-expanded="${opened.has(it.id)}"><i class="fa-solid fa-chevron-right"></i><span><b>${esc(it.name || '이름 없음')}</b><small>${sub(it)}</small></span></button>
+                ${putHtml(it)}
+            </div>
+            <div class="jgq-body">
+                <input type="text" class="text_pole" data-q="name" value="${esc(it.name)}" placeholder="이름">
+                <textarea class="text_pole" data-q="text" placeholder="조각프롬 내용">${esc(it.text)}</textarea>
+                <button type="button" class="jg-btn" data-q-del><i class="fa-solid fa-trash"></i> 삭제</button>
+            </div>
+        </div>`;
+    const listHtml = () => S().items.map(rowHtml).join('')
+        || '<div class="jg-empty" style="margin:10px 16px">아직 조각프롬이 없어요.<br>아래 “추가” 버튼을 눌러보세요.</div>';
+    const dialog = $(`
+        <dialog id="jogak_quick" aria-label="조각 프롬 켜고 끄기">
+            <label class="jgq-row jgq-all"><span>조각 프롬 전체<small>끄면 아래 설정은 그대로 두고 모두 쉬어요</small></span>${sw('data-all', !S().off)}</label>
+            <div class="jgq-list ${S().off ? 'off' : ''}">${listHtml()}</div>
+            <div class="jgq-foot"><button type="button" class="jg-btn primary" data-add><i class="fa-solid fa-plus"></i> 추가</button><button type="button" class="jg-btn" data-close>닫기</button></div>
+        </dialog>`.trim())[0];
+
+    // 창을 만져도 뒤의 실리 패널이 닫히지 않게 한다
+    for (const type of ['mousedown', 'touchstart', 'pointerdown', 'click', 'keydown']) {
+        dialog.addEventListener(type, (e) => e.stopPropagation(), { passive: true });
+    }
+    dialog.addEventListener('click', (e) => {
+        if (e.target === dialog || e.target.closest('[data-close]')) {
+            dialog.close();
+            return;
+        }
+        const list = dialog.querySelector('.jgq-list');
+        if (e.target.closest('[data-add]')) {
+            const it = newItem();
+            it.collapsed = true;
+            S().items.push(it);
+            opened.add(it.id);
+            saveSettingsDebounced();
+            list.innerHTML = listHtml();
+            list.lastElementChild.scrollIntoView({ block: 'nearest' });
+            list.lastElementChild.querySelector('input').select();
+            drawMenu();
+            return;
+        }
+        const row = e.target.closest('.jgq-item');
+        const it = row && S().items.find((x) => x.id === row.dataset.id);
+        if (!it) return;
+        if (e.target.closest('.jg-put')) {
+            setEnabled(it, !it.enabled);
+            row.classList.toggle('off', !it.enabled);
+            row.querySelector('.jg-put').outerHTML = putHtml(it);
+        } else if (e.target.closest('[data-q-del]')) {
+            if (removeItem(it.id)) list.innerHTML = listHtml();
+        } else if (e.target.closest('.jgq-open')) {
+            const open = row.classList.toggle('open');
+            opened[open ? 'add' : 'delete'](it.id);
+            row.querySelector('.jgq-open').setAttribute('aria-expanded', String(open));
+        }
+    });
+    dialog.addEventListener('input', (e) => {
+        const it = S().items.find((x) => x.id === e.target.closest('.jgq-item')?.dataset.id);
+        if (!it || !e.target.dataset.q) return;
+        it[e.target.dataset.q] = e.target.value;
+        const label = e.target.closest('.jgq-item').querySelector('.jgq-open span');
+        label.querySelector('b').textContent = it.name || '이름 없음';
+        label.querySelector('small').textContent = sub(it);
         saveSettingsDebounced();
+        drawMenu();
+    });
+    dialog.addEventListener('close', () => {
+        dialog.remove();
         renderList();
     });
+    dialog.addEventListener('change', (e) => {
+        if (e.target.matches('[data-all]')) {
+            S().off = !e.target.checked;
+            dialog.querySelector('.jgq-list').classList.toggle('off', S().off);
+            saveSettingsDebounced();
+            refreshPreview();
+            drawMenu();
+            return;
+        }
+    });
+    document.body.append(dialog);
+    applyMode();
+    dialog.showModal();
+}
+
+function buildMenu() {
+    if ($('#jogak_menu').length) return;
+    $('#extensionsMenu').append(`
+        <div id="jogak_menu_container" class="extension_container interactable" tabindex="0">
+            <div id="jogak_menu" class="list-group-item flex-container flexGap5 interactable" tabindex="0" title="조각 프롬을 바로 켜고 꺼요">
+                <div class="fa-solid fa-puzzle-piece extensionsMenuExtensionButton"></div>
+                <span></span>
+            </div>
+        </div>`);
+    $('#jogak_menu').on('click', openQuick);
+    drawMenu();
 }
 
 /* ---------- 초기화 ---------- */
@@ -925,7 +1165,15 @@ jQuery(() => {
     if (!Array.isArray(S().items)) S().items = [];
     if (!S().placements || typeof S().placements !== 'object') S().placements = {};
 
+    for (const it of S().items) {
+        if (!it.always) continue;
+        // 3.3.0에서 '상시 적용'으로 정한 자리는 모든 프리셋에 그대로 쓴다
+        for (const preset of Object.keys(S().placements)) delete S().placements[preset][it.id];
+        delete it.always;
+    }
+
     buildUI();
+    buildMenu();
 
     // 프롬프트를 조립하기 바로 직전에 넣고, 조립되면 바로 뺀다.
     // 생성 시작 때 미리 넣으면 그 사이 다른 확장(기억·요약 등)의 백그라운드 생성이 끝나면서 조각프롬까지 빠진다.

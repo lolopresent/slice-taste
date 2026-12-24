@@ -1,10 +1,10 @@
 {
-  "display_name": "조각 프롬 자동 삽입",
+  "display_name": "🧩 조각 프롬 퍼즐",
   "loading_order": 100,
   "requires": [],
   "optional": [],
   "js": "index.js",
   "css": "",
   "author": "Oat",
-  "version": "3.6.0"
+  "version": "3.8.0"
 }

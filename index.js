@@ -313,6 +313,17 @@ function profileLabel(p) {
     return p.model && !p.name.includes(p.model) ? `${p.name} · ${p.model}` : p.name;
 }
 
+// 줄바꿈: ¦ 는 끊어도 되는 곳, 줄바꿈 문자는 새 줄. 말뭉치 중간에서는 안 끊긴다
+const wrap = (html) => html.split('\n').map((l) => l.split('¦').map((x) => `<span class="jg-ph">${x}</span>`).join(' ')).join('<br>');
+
+const HELP = [
+    ['조각 넣기', '조각 프롬 추가를 누르고¦이름과 내용을 적으면 켜져요.\n버튼을 누를 때마다¦적용됨과 미적용이 바뀌어요.'],
+    ['명당 찾기', '조각을 펼쳐서¦AI가 자리 찾기를 고르고 찾아요.\n마음에 들면¦이 자리에 적용하기를 눌러요.'],
+    ['프롬프트를 바꾸면', '적용된 조각은¦알아서 따라 들어가요.\n명당을 찾아 본 조각은¦새 프롬프트의 명당도 찾아가요.\n자리는¦프롬프트마다 따로 기억해요.'],
+    ['한 프롬프트에서만 쓰기', '맨 위의 연결 저장을 누르면¦지금 프롬프트에서만 들어가요.\n다른 프롬프트에서 연결하기를 누르면¦두 곳 다 들어가요.\n연결 풀기를 누르면¦다시 어디서든 들어가요.'],
+    ['순서 바꾸기, 지우기', '왼쪽 점을 끌면¦순서가 바뀌어요.\n조각을 꾹 누르면¦여러 개를 골라 지울 수 있어요.'],
+];
+
 // 쓴 모델 이름만 알약으로 보여 준다 (예전에 저장된 '프로필 · 모델'은 모델만 떼어 쓴다)
 function modelPill(label) {
     const name = String(label ?? '').split(' · ').at(-1).trim();
@@ -404,7 +415,8 @@ function errorText(error) {
     return String(e?.message ?? e).replace(/[\w-]{30,}/g, '***').slice(0, 160);
 }
 
-async function findPlaces(items) {
+// direct: 새 프롬프트에서 알아서 찾을 때는 적용 버튼 없이 바로 그 자리로 들어간다
+async function findPlaces(items, direct = false) {
     items = items.filter((it) => it.text.trim() && !finding.has(it.id));
     const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX)).map((e) => ({ ...e }));
     if (!items.length || !order.length) return;
@@ -431,8 +443,10 @@ async function findPlaces(items) {
                 failed.set(it.id, 'AI가 목록에 없는 자리를 골랐어요');
                 return;
             }
-            it.proposals = {
-                ...it.proposals,
+            const box = direct ? 'autoPlacements' : 'proposals';
+            if (direct) checks.delete(it.id);
+            it[box] = {
+                ...it[box],
                 [preset]: {
                     anchor: order[index].identifier,
                     anchorName: names[index],
@@ -466,9 +480,13 @@ function findForNewPreset() {
             && (Object.keys(it.autoPlacements ?? {}).length || Object.keys(it.proposals ?? {}).length)
             && !proposalOf(it)
             && (!foundPlacement(it) || resolveAnchorId(order, foundPlacement(it)) === null));
-        findPlaces(items).then(() => {
-            const ready = items.filter(proposalOf).length;
-            if (ready) toastr.info(`조각 ${ready}개의 자리를 찾았어요. 조각 프롬 퍼즐에서 적용하기를 누르면 그 자리로 들어가요.`, '🧩 조각 프롬 퍼즐');
+        const preset = currentPreset();
+        findPlaces(items, true).then(() => {
+            const ready = items.filter((it) => !failed.has(it.id) && it.autoPlacements?.[preset]).length;
+            const missed = items.filter((it) => failed.has(it.id)).length;
+            if (ready) toastr.success(`조각 ${ready}개가 “${preset}”의 명당✨으로 들어갔어요.`, '🧩 조각 프롬 퍼즐', { escapeHtml: true });
+            if (missed) toastr.warning(`조각 ${missed}개는 명당을 못 찾아서 정해 둔 자리나 맨 끝에 들어가요.`, '🧩 조각 프롬 퍼즐');
+            drawMenu();
         });
     }, 1500);
 }
@@ -554,11 +572,11 @@ function drawReview() {
                     ${x.tip ? `<p class="tip">${esc(x.tip)}</p>` : ''}
                     <div class="jg-acts">${putButton(x.id, x.name)}${x.otherId ? putButton(x.otherId, x.other) : ''}</div>
                 </div>`).join('')
-            : `<div class="jg-spot"><i class="fa-solid fa-circle-check"></i><div>켜 둔 조각 ${review.count}개를 봤는데 겹치거나 반대되는 게 없어요</div></div>`;
+            : `<div class="jg-spot"><i class="fa-solid fa-circle-check"></i><div>${wrap(`켜 둔 조각 ${review.count}개를 봤는데¦겹치거나 반대되는 게 없어요`)}</div></div>`;
         body += `<div class="jg-note">${esc(review.preset)} 프롬프트 기준이에요</div>${modelPill(review.by)}`;
     }
     $box.html(`
-        <div class="jg-label">켜 둔 조각끼리, 그리고 지금 프롬프트와 겹치거나 반대되는 걸 찾아요</div>
+        <div class="jg-label">${wrap('켜 둔 조각끼리, 그리고 지금 프롬프트와¦겹치거나 반대되는 걸 찾아요')}</div>
         <label class="jg-field"><span class="jg-label">검사할 AI</span><select class="text_pole jg-finder">${finderOptions()}</select></label>
         ${body}
         <button type="button" class="jg-btn primary" id="jogak_review_run" ${busy || !count ? 'disabled' : ''}>${count ? `${review.state === 'done' ? '다시 검사하기' : '검사하기'} (조각 ${count}개, ${presetTokens()})` : '켜 둔 조각이 없어요'}</button>`);
@@ -585,7 +603,7 @@ function proposalHtml(it) {
     try {
         return `<div class="jg-proposal">
                     <div class="jg-by">${modelPill(pl.by)}<b>${pl.by ? `${josa(pl.by)} ` : 'AI가 '}추천하는 명당✨️</b></div>
-                    <div>${esc(placeText(it))}<small>${esc(pl.reason)}</small></div>
+                    <div>${wrap(esc(placeText(it)).replace('” 바로','”¦바로'))}<small>${esc(pl.reason)}</small></div>
                     ${nearbyHtml(it, '적용하면 이 자리에 들어가요')}
                     <button type="button" class="jg-btn jg-apply"><i class="fa-solid fa-check"></i> 이 자리에 적용하기</button>
                 </div>`;
@@ -643,7 +661,7 @@ function verify(chat) {
             missed++;
             checks.set(it.id, {
                 state: 'miss',
-                text: '방금 받은 답변에 못 들어갔어요. 채팅이 너무 길거나 다른 확장이 내용을 바꿨을 수 있어요',
+                text: '방금 받은 답변에 못 들어갔어요\n채팅이 너무 길거나¦다른 확장이 내용을 바꿨을 수 있어요',
             });
         }
     }
@@ -653,7 +671,7 @@ function verify(chat) {
 function finishCheck(total, missed) {
     const time = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
     lastCheck = total
-        ? `<i class="fa-solid ${missed ? 'fa-triangle-exclamation' : 'fa-circle-check'}"></i> 방금 받은 답변(${time})에 ${missed ? `${total}개 중 ${missed}개가 못 들어갔어요` : `${total}개 모두 잘 들어갔어요`}`
+        ? `<i class="fa-solid ${missed ? 'fa-triangle-exclamation' : 'fa-circle-check'}"></i> <span class="jg-ph">방금 받은 답변(${time})에</span> ${missed ? `${total}개 중 ${missed}개가 못 들어갔어요` : `${total}개 모두 잘 들어갔어요`}`
         : '';
     // 같은 이유로 답변마다 알림이 뜨지 않게, 빠진 조각프롬이 달라졌을 때만 알린다
     const missedIds = [...checks].filter(([, c]) => c.state === 'miss').map(([id]) => id).join();
@@ -665,8 +683,8 @@ function finishCheck(total, missed) {
 
 function checkHtml(it) {
     if (!it.enabled || !it.text.trim() || S().off) return '';
-    const line = (state, icon, text) => `<div class="jg-check ${state}"><i class="fa-solid ${icon}"></i><span>${esc(text)}</span></div>`;
-    if (!linkedHere(it)) return line('', 'fa-link', `${linkedNames(it)}에 연결돼 있어서 지금은 안 들어가요`);
+    const line = (state, icon, text) => `<div class="jg-check ${state}"><i class="fa-solid ${icon}"></i><span>${wrap(esc(text).replace('” 바로','”¦바로'))}</span></div>`;
+    if (!linkedHere(it)) return line('', 'fa-link', `${linkedNames(it)}에 연결돼 있어서¦지금은 안 들어가요`);
     const c = checks.get(it.id);
     if (c) return line(c.state, { ok: 'fa-circle-check', miss: 'fa-triangle-exclamation', unknown: 'fa-circle-question' }[c.state], c.text);
     const place = placeText(it);
@@ -678,7 +696,7 @@ function drawChecks() {
         dirty = true;
         return;
     }
-    $('#jogak_last').html(lastCheck || (main_api !== 'openai' ? '지금 연결 방식에서는 조각이 안 들어가요. API 연결을 Chat Completion으로 바꿔 주세요.' : '') || '답변을 하나 받으면 조각들이 잘 들어갔는지 여기에 알려 드려요.');
+    $('#jogak_last').html(lastCheck || (main_api !== 'openai' ? wrap('지금 연결 방식에서는 조각이 안 들어가요.\nAPI 연결을¦Chat Completion으로 바꿔 주세요.') : '') || wrap('답변을 하나 받으면¦조각들이 잘 들어갔는지 알려 드려요.'));
     $('#jogak_list .jg-card').each((_, el) => {
         const it = S().items.find((x) => x.id === el.dataset.id);
         $(el).children('.jg-check').remove();
@@ -809,6 +827,13 @@ function injectStyle() {
         :is(#jogak_panel,#jogak_quick) .jg-put.empty{color:var(--jg-sub);border-style:dashed}
         #jogak_panel .jg-toolbar{display:flex;flex-wrap:wrap;gap:4px}
         #jogak_panel #jogak_add{display:flex;align-items:center;justify-content:center;gap:7px;width:100%;min-height:46px;border-radius:14px;border:1px solid transparent;background:var(--jg-sea);color:var(--jg-on-sea);font-size:15px;box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 4px 12px rgba(112,88,44,.24)}
+        :is(#jogak_panel,#jogak_quick){word-break:keep-all;overflow-wrap:break-word;text-wrap:pretty}
+        :is(#jogak_panel,#jogak_quick) :is(textarea,input,select){word-break:normal}
+        .jg-help summary{display:flex;align-items:center;gap:7px;min-height:40px;padding:0 4px;font-size:13px;color:var(--jg-sub);cursor:pointer;list-style:none}
+        .jg-help summary::-webkit-details-marker{display:none}
+        .jg-help-body{display:flex;flex-direction:column;gap:13px;padding:14px;border-radius:14px;background:var(--jg-well);font-size:13px;line-height:1.55}
+        .jg-help-body p{margin:2px 0 0;color:var(--jg-sub)}
+        .jg-ph{display:inline-block;max-width:100%}
         #jogak_version{margin-left:8px;font-size:12px;font-weight:400;opacity:.6}
         .jg-top{display:flex;align-items:center;gap:8px}
         .jg-now{flex:1;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:4px}
@@ -963,15 +988,15 @@ function spotHtml(it, order) {
     if (!finding.has(it.id) && !failed.has(it.id) && proposalOf(it)) return proposalHtml(it);
     const box = (icon, main, sub = '', tail = '') =>
         `<div class="jg-spot"><i class="fa-solid ${icon}"></i><div>${main}${sub ? `<small>${sub}</small>` : ''}${tail}</div></div>`;
-    if (finding.has(it.id)) return box('fa-spinner fa-spin', '프롬프트를 읽고 자리를 찾고 있어요', '', modelPill(finderLabel()));
+    if (finding.has(it.id)) return box('fa-spinner fa-spin', wrap('프롬프트를 읽고¦자리를 찾고 있어요'), '', modelPill(finderLabel()));
     const found = foundPlacement(it);
     const id = found && resolveAnchorId(order, found);
     const now = id
         ? `<b>${esc(promptName(id))}</b> 바로 ${found.where === 'before' ? '위' : '아래'}${depthOf(id) ? ` · 깊이 ${depthOf(id).depth}` : ''}`
         : '';
-    if (failed.has(it.id)) return box('fa-triangle-exclamation', '자리를 찾지 못했어요', `${esc(failed.get(it.id))}<br>${now ? `그동안은 ${now}에 들어가요` : '그동안은 정해 둔 자리나 맨 끝에 들어가요'}`);
-    if (now) return box(it.enabled ? 'fa-circle-check' : 'fa-location-dot', it.enabled ? `적용됨 · ${now}` : `정해 둔 자리: ${now}`, `${esc(found.reason)}${found.sign && found.sign !== signOf(it) ? '<br><b>찾은 뒤에 내용이 바뀌었어요. 다시 찾아 주세요.</b>' : ''}`, modelPill(found.by)) + (it.enabled ? '' : '<button type="button" class="jg-btn jg-on"><i class="fa-solid fa-check"></i> 이 자리에 적용하기</button>');
-    return box('fa-location-dot', '아직 이 프롬프트에서 자리를 안 찾았어요', '찾은 다음 적용하기를 눌러야 그 자리로 들어가요. 그 전에는 정해 둔 자리나 맨 끝에 들어가요');
+    if (failed.has(it.id)) return box('fa-triangle-exclamation', '자리를 찾지 못했어요', `${esc(failed.get(it.id))}<br>${now ? `그동안은 ${now}에 들어가요` : wrap('그동안은 정해 둔 자리나¦맨 끝에 들어가요')}`);
+    if (now) return box(it.enabled ? 'fa-circle-check' : 'fa-location-dot', it.enabled ? `적용됨 · ${now}` : `정해 둔 자리: ${now}`, `${esc(found.reason)}${found.sign && found.sign !== signOf(it) ? '<br><b>찾은 뒤에 내용이 바뀌었어요.<br>다시 찾아 주세요.</b>' : ''}`, modelPill(found.by)) + (it.enabled ? '' : '<button type="button" class="jg-btn jg-on"><i class="fa-solid fa-check"></i> 이 자리에 적용하기</button>');
+    return box('fa-location-dot', wrap('아직 이 프롬프트에서¦자리를 안 찾았어요'), wrap('찾은 다음 적용하기를 눌러야¦그 자리로 들어가요.\n그 전에는 정해 둔 자리나¦맨 끝에 들어가요.'));
 }
 
 function autoHtml(it, order) {
@@ -984,18 +1009,18 @@ function autoHtml(it, order) {
                     <span class="jg-label">프롬프트를 읽고 자리를 찾아 줄 AI</span>
                     <select class="text_pole jg-finder"><option value="">채팅과 같은 연결${model ? ` · ${esc(model)}` : ''}</option>${options}</select>
                 </label>
-                ${profiles.length ? '' : '<div class="jg-note">다른 AI를 쓰려면 실리의 API 연결 화면에서 연결 프로필을 저장해 주세요. 저장하면 여기에 나와요.</div>'}
+                ${profiles.length ? '' : '<div class="jg-note">' + wrap('다른 AI를 쓰려면¦실리의 API 연결 화면에서¦연결 프로필을 저장해 주세요.\n저장하면 여기에 나와요.') + '</div>'}
                 <label class="jg-field full">
                     <span class="jg-label">원하는 자리 (비워 두면 알아서 찾아요)</span>
                     <input type="text" class="text_pole" data-field="wish" value="${esc(it.wish ?? '')}" placeholder="예: 문체 토글 쪽에">
                 </label>
                 ${spotHtml(it, order)}
                 <button type="button" class="jg-btn ${proposalOf(it) ? '' : 'primary'} jg-find" ${finding.has(it.id) ? 'disabled' : ''}><i class="fa-solid fa-wand-magic-sparkles"></i> ${foundPlacement(it) || proposalOf(it) ? '다시 찾기' : '자리 찾기'}</button>
-                <div class="jg-note full">찾을 때만 켜진 토글을 읽어요 · ${presetTokens()}</div>
+                <div class="jg-note full">${wrap(`찾을 때만 켜진 토글을 읽어요¦(${presetTokens()})`)}</div>
                 <label class="jg-always">
                     <span class="jg-always-text">
-                        <b>새 프롬프트에서도 알아서 찾기</b>
-                        <small>처음 쓰는 프롬프트에서 한 번 찾아 두고, 적용하기를 누르면 그 자리로 들어가요</small>
+                        <b>프롬프트를 바꿔도 명당 따라가기</b>
+                        <small>${wrap('처음 쓰는 프롬프트로 바꾸면¦알아서 찾아 바로 들어가요.\n한 번 찾은 자리는 기억해요.')}</small>
                     </span>
                     <span class="jg-switch">
                         <input type="checkbox" class="jg-autofind" ${S().noAutoFind ? '' : 'checked'}>
@@ -1107,7 +1132,7 @@ function bodyHtml(it) {
                     <span class="jg-label">위치 기준 항목</span>
                     <select class="text_pole" data-field="anchor" ${order.length ? '' : 'disabled'}>${anchorOptionsHtml(order, resolved)}</select>
                 </div>
-                ${missing ? `<div class="jg-note">이 프롬프트에는 ${pl.anchorName ? `“${esc(pl.anchorName)}” 항목이` : '정해 둔 기준 항목이'} 없어서 맨 끝에 넣어요. 여기서 다시 고르면 이 프롬프트에만 따로 기억해요.</div>` : ''}
+                ${missing ? `<div class="jg-note">이 프롬프트에는 ${pl.anchorName ? `“${esc(pl.anchorName)}” 항목이` : '정해 둔 기준 항목이'} 없어서 맨 끝에 넣어요.<br>${wrap('여기서 다시 고르면¦이 프롬프트에만 따로 기억해요.')}</div>` : ''}
                 <label class="jg-field full">
                     <span class="jg-label">저장해 둔 위치</span>
                     <select class="text_pole jg-position-preset">
@@ -1157,7 +1182,7 @@ function renderList() {
     $('#jogak_list').html(
         items.length
             ? items.map(itemHtml).join('')
-            : '<div class="jg-empty">아직 조각프롬이 없어요.<br>아래 “조각 추가” 버튼을 눌러보세요.</div>',
+            : '<div class="jg-empty">아직 조각프롬이 없어요.<br>아래 “조각 프롬 추가”를 눌러 보세요.</div>',
     );
     drawFold();
     drawChecks();
@@ -1314,7 +1339,6 @@ function makeSortable(list, rowSelector, afterDrop) {
 
 function drawFold() {
     const allClosed = S().items.length > 0 && S().items.every((it) => it.collapsed);
-    $('#jogak_hint').toggle(S().items.length > 0);
     $('#jogak_fold').toggle(S().items.length > 1).attr({ title: allClosed ? '모두 펼치기' : '모두 접기', 'aria-label': allClosed ? '모두 펼치기' : '모두 접기' });
     $('#jogak_fold i').attr('class', `fa-solid ${allClosed ? 'fa-angles-down' : 'fa-angles-up'}`);
 }
@@ -1377,11 +1401,14 @@ function buildUI() {
                     <div class="jg-linkbar" id="jogak_linkbar"></div>
                     <div class="jg-preview" id="jogak_preview_out"></div>
                     <div id="jogak_review" style="display:none"></div>
-                    <div class="jg-note" id="jogak_all_off">지금은 전체가 꺼져 있어서 아무것도 안 들어가요. 채팅창 마법봉 메뉴의 “조각 프롬 퍼즐”에서 켤 수 있어요.</div>
+                    <div class="jg-note" id="jogak_all_off">${wrap('지금은 전체가 꺼져 있어서¦아무것도 안 들어가요.\n채팅창 마법봉 메뉴의¦“조각 프롬 퍼즐”에서 켤 수 있어요.')}</div>
                     <div class="jg-last" id="jogak_last"></div>
                     <div id="jogak_list"></div>
-                    <div class="jg-btn primary" id="jogak_add"><i class="fa-solid fa-plus"></i> 조각 추가</div>
-                    <div class="jg-note" id="jogak_hint">조각을 꾹 누르면 여러 개를 골라서 지울 수 있어요.</div>
+                    <div class="jg-btn primary" id="jogak_add"><i class="fa-solid fa-plus"></i> 조각 프롬 추가</div>
+                    <details class="jg-help">
+                        <summary><i class="fa-solid fa-circle-question"></i> 사용법</summary>
+                        <div class="jg-help-body">${HELP.map(([t, d]) => `<div><b>${t}</b><p>${wrap(d)}</p></div>`).join('')}</div>
+                    </details>
                     <div class="jg-mode"><span class="jg-label">밝기</span><div class="jg-seg"><button type="button" data-mode="auto">자동</button><button type="button" data-mode="light">밝게</button><button type="button" data-mode="dark">어둡게</button></div></div>
                 </div>
             </div>
@@ -1424,7 +1451,7 @@ function buildUI() {
         }
         $out.html(
             previewHtml() ||
-                '<div>프롬프트 목록을 읽지 못했어요. Chat Completion으로 연결돼 있는지 확인하세요.</div>',
+                '<div>프롬프트 목록을 읽지 못했어요.<br>Chat Completion으로 연결돼 있는지 확인하세요.</div>',
         ).show();
     });
 
@@ -1659,6 +1686,7 @@ function applyMode() {
 function pressPut(it) {
     if (it.enabled && !linkedHere(it)) linkPreset(it, currentPreset());
     else setEnabled(it, !it.enabled);
+    if (it.enabled) findForNewPreset(); // 이 프롬프트에서 처음 켜거나 연결했으면 명당을 찾는다
 }
 
 function setEnabled(it, enabled) {
@@ -1696,8 +1724,8 @@ function openQuick() {
         const c = checks.get(it.id);
         if (!linkedHere(it)) return '다른 프롬프트에 연결돼 있어요';
         if (c?.state === 'miss') return '방금 받은 답변에 못 들어갔어요';
-        if (it.auto && proposalOf(it)) return 'AI가 자리를 찾았어요. 펼쳐서 확인해 주세요';
-        return it.enabled ? placeText(it) : '';
+        if (it.auto && proposalOf(it)) return wrap('AI가 자리를 찾았어요.¦펼쳐서 확인해 주세요');
+        return it.enabled ? wrap(esc(placeText(it)).replace('” 바로','”¦바로')) : '';
     };
     const opened = new Set();
     const rowHtml = (it) => `
@@ -1718,7 +1746,7 @@ function openQuick() {
         || '<div class="jg-empty" style="margin:10px 16px">아직 조각프롬이 없어요.<br>아래 “추가” 버튼을 눌러보세요.</div>';
     const dialog = $(`
         <dialog id="jogak_quick" aria-label="조각 프롬 켜고 끄기">
-            <label class="jgq-row jgq-all"><span>조각 프롬 전체<small>끄면 아래 설정은 그대로 두고 모두 쉬어요</small></span>${sw('data-all', !S().off)}</label>
+            <label class="jgq-row jgq-all"><span>조각 프롬 전체<small>${wrap('끄면 아래 설정은 그대로 두고¦모두 쉬어요')}</small></span>${sw('data-all', !S().off)}</label>
             <div class="jgq-list ${S().off ? 'off' : ''}">${listHtml()}</div>
             <div class="jgq-foot"><button type="button" class="jg-btn primary" data-add><i class="fa-solid fa-plus"></i> 추가</button><button type="button" class="jg-btn" data-close>닫기</button></div>
         </dialog>`.trim())[0];
@@ -1768,7 +1796,7 @@ function openQuick() {
         e.target.closest('.jgq-item').querySelector('.jg-put').outerHTML = putHtml(it);
         const label = e.target.closest('.jgq-item').querySelector('.jgq-open span');
         label.querySelector('b').textContent = it.name || '이름 없음';
-        label.querySelector('small').textContent = sub(it);
+        label.querySelector('small').innerHTML = sub(it);
         saveSoon();
         drawMenu();
     });

@@ -127,7 +127,7 @@ function setPlacement(itemId, patch) {
 /* ---------- 프롬프트 연결 ---------- */
 
 // it.presets가 없으면 모든 프롬프트, 있으면 적힌 프롬프트에서만 들어간다
-const linkedHere = (it) => !Array.isArray(it.presets) || it.presets.includes(currentPreset());
+const linkedHere = (it) => !it.presets?.length || it.presets.includes(currentPreset());
 
 function presetNames() {
     const names = Object.keys(openai.openai_setting_names ?? {});
@@ -655,7 +655,7 @@ function finishCheck(total, missed) {
 function checkHtml(it) {
     if (!it.enabled || !it.text.trim() || S().off) return '';
     const line = (state, icon, text) => `<div class="jg-check ${state}"><i class="fa-solid ${icon}"></i><span>${esc(text)}</span></div>`;
-    if (!linkedHere(it)) return line('', 'fa-link', it.presets.length ? `${linkedNames(it)}에 연결돼 있어서 지금은 안 들어가요` : '연결한 프롬프트가 없어서 안 들어가요');
+    if (!linkedHere(it)) return line('', 'fa-link', `${linkedNames(it)}에 연결돼 있어서 지금은 안 들어가요`);
     const c = checks.get(it.id);
     if (c) return line(c.state, { ok: 'fa-circle-check', miss: 'fa-triangle-exclamation', unknown: 'fa-circle-question' }[c.state], c.text);
     const place = placeText(it);
@@ -795,11 +795,15 @@ function injectStyle() {
         :is(#jogak_panel,#jogak_quick) .jg-put.on{border:1px solid transparent;background:var(--jg-sea);color:var(--jg-on-sea);font-weight:600;box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 4px 12px rgba(112,88,44,.24)}
 
         /* 버튼과 입력칸 */
-        #jogak_panel .jg-toolbar.three:not(.jg-position-actions) .jg-btn:not(#jogak_add){flex:1 1 0}
         :is(#jogak_panel,#jogak_quick) .jg-put.empty{color:var(--jg-sub);border-style:dashed}
         #jogak_panel .jg-toolbar{display:flex;flex-wrap:wrap;gap:4px}
         #jogak_panel #jogak_add{display:flex;align-items:center;justify-content:center;gap:7px;width:100%;min-height:46px;border-radius:14px;border:1px solid transparent;background:var(--jg-sea);color:var(--jg-on-sea);font-size:15px;box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 4px 12px rgba(112,88,44,.24)}
-        #jogak_panel .jg-toolbar:not(.jg-position-actions) .jg-btn:not(#jogak_add){flex:1 1 40%;padding:7px 6px;border-color:transparent;background:transparent;color:var(--jg-sub);font-size:13px}
+        .jg-top{display:flex;align-items:center;gap:8px}
+        .jg-now{flex:1;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:4px}
+        #jogak_panel .jg-now .jg-pill{max-width:100%;box-sizing:border-box;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+        .jg-tools{flex:none;display:flex;gap:4px}
+        #jogak_panel .jg-tools button{width:40px;height:40px;margin:0;padding:0;border:1px solid var(--jg-line);border-radius:12px;background:var(--jg-piece);color:var(--jg-sub);font-size:14px;cursor:pointer}
+        #jogak_panel .jg-tools button:active{color:var(--jg-ink)}
         #jogak_panel .jg-position-actions{display:grid;gap:6px;grid-template-columns:repeat(auto-fit,minmax(84px,1fr))}
         :is(#jogak_panel,#jogak_quick) .jg-btn{min-height:40px;box-sizing:border-box;border:1px solid var(--jg-line);border-radius:10px;background:var(--jg-piece);color:var(--jg-ink)}
         :is(#jogak_panel,#jogak_quick) .jg-btn.primary{border-color:var(--jg-tone);background:transparent;color:var(--jg-tone);font-weight:600}
@@ -917,7 +921,7 @@ function injectStyle() {
         #jogak_quick .jgq-foot{border-top:1px solid var(--jg-line)}
         #jogak_quick .jgq-foot .jg-btn{flex:1}
         #jogak_quick .jgq-foot .jg-btn.primary{background:var(--jg-solid)}
-        @media (max-width:360px){#jogak_panel{padding:12px 8px}#jogak_panel .jg-grid{grid-template-columns:1fr}#jogak_panel .jg-card-head{gap:6px;padding:8px}:is(#jogak_panel,#jogak_quick) .jg-put{padding:0 10px}}
+        @media (max-width:360px){#jogak_panel .jg-tools button{width:36px;height:38px}#jogak_panel{padding:12px 8px}#jogak_panel .jg-grid{grid-template-columns:1fr}#jogak_panel .jg-card-head{gap:6px;padding:8px}:is(#jogak_panel,#jogak_quick) .jg-put{padding:0 10px}}
         @media (prefers-reduced-motion:reduce){:is(#jogak_panel,#jogak_quick) *{transition:none!important}}
         .jg-empty{text-align:center;opacity:.65;font-size:13px;padding:16px;border:1px dashed var(--SmartThemeBorderColor);border-radius:12px}
         .jg-preview{display:none;font-family:monospace;font-size:12px;border:1px solid var(--SmartThemeBorderColor);border-radius:10px;padding:8px;max-height:260px;overflow:auto;background:rgba(0,0,0,.25)}
@@ -1050,7 +1054,7 @@ function linkHtml(it) {
         `<button type="button" class="jg-chip ${name === currentPreset() ? 'now' : ''}" data-unlink="${esc(name)}" title="연결 끊기"><span>${esc(name)}</span><i class="fa-solid fa-xmark"></i></button>`).join('');
     const rest = presetNames().filter((name) => !it.presets.includes(name));
     return `<div class="jg-links">
-                    ${chips || '<div class="jg-note">연결한 프롬프트가 없어서 아무 데도 안 들어가요. 아래에서 골라 주세요.</div>'}
+                    ${chips}
                     <select class="text_pole jg-link-add"><option value="">+ 프롬프트 연결하기</option>${rest.map((name) => `<option value="${esc(name)}">${esc(name)}${name === currentPreset() ? ' (지금 프롬프트)' : ''}</option>`).join('')}</select>
                 </div>`;
 }
@@ -1305,8 +1309,7 @@ function makeSortable(list, rowSelector, afterDrop) {
 function drawFold() {
     const allClosed = S().items.length > 0 && S().items.every((it) => it.collapsed);
     $('#jogak_hint').toggle(S().items.length > 0);
-    $('#jogak_panel .jg-toolbar').first().toggleClass('three', S().items.length < 2);
-    $('#jogak_fold').toggle(S().items.length > 1).find('span').text(allClosed ? '모두 펼치기' : '모두 접기');
+    $('#jogak_fold').toggle(S().items.length > 1).attr({ title: allClosed ? '모두 펼치기' : '모두 접기', 'aria-label': allClosed ? '모두 펼치기' : '모두 접기' });
     $('#jogak_fold i').attr('class', `fa-solid ${allClosed ? 'fa-angles-down' : 'fa-angles-up'}`);
 }
 
@@ -1356,14 +1359,16 @@ function buildUI() {
             </div>
             <div class="inline-drawer-content">
                 <div class="jg-wrap" id="jogak_panel">
-                    <div class="jg-meta">현재 프롬프트 <span class="jg-pill" id="jogak_preset_name"></span></div>
-                    <div class="jg-linkbar" id="jogak_linkbar"></div>
-                    <div class="jg-toolbar">
-                        <div class="jg-btn" id="jogak_fold"><i class="fa-solid fa-angles-up"></i> <span>모두 접기</span></div>
-                        <div class="jg-btn" id="jogak_refresh"><i class="fa-solid fa-rotate"></i> 새로고침</div>
-                        <div class="jg-btn" id="jogak_preview"><i class="fa-solid fa-list-ol"></i> 순서 미리보기</div>
-                        <div class="jg-btn" id="jogak_review_open"><i class="fa-solid fa-code-compare"></i> 겹침 검사</div>
+                    <div class="jg-top">
+                        <div class="jg-now"><span class="jg-label">현재 프롬프트</span><span class="jg-pill" id="jogak_preset_name"></span></div>
+                        <div class="jg-tools">
+                            <button type="button" id="jogak_fold" title="모두 접기" aria-label="모두 접기"><i class="fa-solid fa-angles-up"></i></button>
+                            <button type="button" id="jogak_refresh" title="새로고침" aria-label="새로고침"><i class="fa-solid fa-rotate"></i></button>
+                            <button type="button" id="jogak_preview" title="순서 미리보기" aria-label="순서 미리보기"><i class="fa-solid fa-list-ol"></i></button>
+                            <button type="button" id="jogak_review_open" title="겹침 검사" aria-label="겹침 검사"><i class="fa-solid fa-code-compare"></i></button>
+                        </div>
                     </div>
+                    <div class="jg-linkbar" id="jogak_linkbar"></div>
                     <div class="jg-preview" id="jogak_preview_out"></div>
                     <div id="jogak_review" style="display:none"></div>
                     <div class="jg-note" id="jogak_all_off">지금은 전체가 꺼져 있어서 아무것도 안 들어가요. 채팅창 마법봉 메뉴의 “조각 프롬 퍼즐”에서 켤 수 있어요.</div>
@@ -1505,6 +1510,7 @@ function buildUI() {
         const it = itemOf(this);
         if (!it?.presets) return;
         it.presets = it.presets.filter((name) => name !== this.dataset.unlink);
+        if (!it.presets.length) delete it.presets; // 마지막 연결을 끊으면 다시 어떤 프롬프트에든 들어간다
         afterLink(it);
     });
     $('#jogak_list').on('change', '.jg-link-add', function () {
@@ -1811,6 +1817,7 @@ jQuery(() => {
         saveSettingsDebounced();
     }
     for (const it of S().items) {
+        if (it.presets && !it.presets.length) delete it.presets; // 연결이 하나도 없으면 연결 안 한 것과 같다
         if (!it.always) continue;
         // 3.3.0에서 '상시 적용'으로 정한 자리는 모든 프롬프트에 그대로 쓴다
         for (const preset of Object.keys(S().placements)) delete S().placements[preset][it.id];

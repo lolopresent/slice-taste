@@ -13,6 +13,7 @@ const MODULE = 'jogak_prom';
 const PREFIX = 'jogak_prom_';
 const START = '__start__';
 const END = '__end__';
+const DEPTH = '__depth__:'; // 뒤에 숫자가 붙는다. 옆 토글과 상관없이 채팅 속 그 깊이에 넣는다
 let injectedOrder;
 
 /* ---------- 유틸 ---------- */
@@ -59,7 +60,15 @@ function promptName(identifier) {
     return p?.name || identifier;
 }
 
+// '__depth__:2' → 2, 아니면 null
+function ownDepth(anchor) {
+    const found = String(anchor ?? '').startsWith(DEPTH) ? /^\d{1,3}$/.exec(String(anchor).slice(DEPTH.length)) : null;
+    return found ? Number(found[0]) : null;
+}
+
 function depthOf(identifier) {
+    const own = ownDepth(identifier);
+    if (own !== null) return { depth: own, order: 100 };
     const p = (oai_settings.prompts || []).find((x) => x.identifier === identifier);
     return p?.injection_position === 1 ? { depth: p.injection_depth ?? 4, order: p.injection_order ?? 100 } : null;
 }
@@ -279,8 +288,11 @@ function activeItems() {
     return S().off ? [] : S().items.filter((it) => it.enabled && it.text.trim() && linkedHere(it));
 }
 
+// 옆 토글이 필요 없는 자리: 맨 처음, 맨 끝, 채팅 속 깊이
+const isFixed = (anchor) => anchor === START || anchor === END || ownDepth(anchor) !== null;
+
 function resolveAnchorId(out, pl) {
-    if (pl.anchor === START || pl.anchor === END) return pl.anchor;
+    if (isFixed(pl.anchor)) return pl.anchor;
     if (out.some((e) => e.identifier === pl.anchor)) return pl.anchor;
     if (pl.anchorName) {
         const matches = out.filter((e) => promptName(e.identifier) === pl.anchorName);
@@ -303,7 +315,7 @@ function buildList(list, items) {
         const anchorId = resolveAnchorId(out, pl) ?? END;
         inserted.push(it);
         anchors.set(it.id, anchorId);
-        const where = anchorId === START || anchorId === END ? 'after' : pl.where;
+        const where = isFixed(anchorId) ? 'after' : pl.where;
         const key = `${anchorId}|${where === 'before' ? 'before' : 'after'}`;
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key).push(it.id);
@@ -315,7 +327,7 @@ function buildList(list, items) {
         const where = key.slice(cut + 1);
         let idx;
         if (anchorId === START) idx = 0;
-        else if (anchorId === END) idx = out.length;
+        else if (isFixed(anchorId)) idx = out.length;
         else {
             idx = out.findIndex((e) => e.identifier === anchorId);
             if (idx < 0) idx = out.length;
@@ -381,15 +393,18 @@ You get the preset's prompt list (index | state | where it is sent | role | name
 How the list works:
 - "sequence" prompts are sent from top to bottom. "Chat History" marks where the conversation goes; prompts after it affect the reply more strongly.
 - "depth N" prompts are placed inside the conversation, N messages from the end. A snippet next to one is sent at the same depth.
+- A snippet can also be placed inside the conversation at a depth you choose, even when no listed prompt uses that depth. Depth 0 is right after the last message, 1 is just before the last message, 4 is four messages from the end. Smaller depth means a stronger effect on the very next reply.
 - "header" rows are only visual section titles or built-in slots.
 - When PROMPT CONTENTS is given, it holds the full text of the prompts that are on, by index. Read all of it and judge by what each prompt really does, not by its name.
 - ⟪ ⟫ mark macros. Some prompts only store text with ⟪setvar::name::text⟫ and another prompt sends it with ⟪getvar::name⟫. The snippet is plain text sent exactly where it is placed, so prefer the spot where related text is really sent.
 For each snippet:
-1. If it has a "wish" (often in Korean), follow the wish.
+1. If it has a "wish" (often in Korean), follow the wish. "깊이 N" in a wish means depth N.
 2. Otherwise put it next to the prompts closest to its purpose: style with style, dialogue with dialogue, length with length, output format with output format, character rules with character rules.
 3. Prefer an anchor that is on. If the matching group is a list of options, put the snippet after the last option of that group.
-4. Never put it between an opening-tag prompt and what that tag wraps, unless it belongs inside. Do not put it after a final prefill or assistant prompt.
-Reply with JSON only: {"placements":[{"snippet":1,"index":12,"where":"before" or "after","reason":"one short, easy Korean sentence ending in 요"}]}`;
+4. Choose a depth instead of an index only when the snippet is a short reminder that must keep working in a long chat (for example stopping repetition, bias, or a habit the model keeps falling back into) and the preset has no fitting group for it that is sent after the conversation or at a depth. Use 1 to 4 for most reminders and 0 only for rules about the format of the very next reply. Never choose a depth for long text or background information.
+5. Never put it between an opening-tag prompt and what that tag wraps, unless it belongs inside. Do not put it after a final prefill or assistant prompt.
+Reply with JSON only: {"placements":[{"snippet":1,"index":12,"where":"before" or "after","reason":"one short, easy Korean sentence ending in 요"}]}
+To choose a depth, replace "index" and "where" with "depth": {"snippet":1,"depth":2,"reason":"..."}`;
 
 // 매크로가 실행되지 않게 괄호를 바꿔서 보낸다
 const maskMacros = (text) => String(text ?? '').replaceAll('{{', '⟪').replaceAll('}}', '⟫').replace(/<(?=USER>|BOT>|CHAR>)/gi, '‹');
@@ -419,7 +434,7 @@ const wrap = (html) => html.split('\n').map((l) => l.split('¦').map((x) => `<sp
 
 const HELP = [
     ['조각 넣기', '조각 프롬 추가를 누르고¦이름과 내용을 적으면 켜져요.\n버튼을 누를 때마다¦적용됨과 미적용이 바뀌어요.'],
-    ['명당 찾기', '조각을 펼쳐서¦AI가 자리 찾기를 고르고 찾아요.\n마음에 들면¦이 자리에 적용하기를 눌러요.'],
+    ['명당 찾기', '조각을 펼쳐서¦AI가 자리 찾기를 고르고 찾아요.\n마음에 들면¦이 자리에 적용하기를 눌러요.\n깊이도¦알아서 정해 줘요.'],
     ['어떤 AI가 좋아요?', '자리 찾기는¦가벼운 모델이면 충분해요.\n겹침 검사는¦똑똑한 모델이 더 꼼꼼해요.\n둘을 따로 고를 수 있어요.'],
     ['프롬프트를 바꾸면', '적용된 조각은¦알아서 따라 들어가요.\n명당을 찾아 본 조각은¦새 프롬프트의 명당도 찾아가요.\n자리는¦프롬프트마다 따로 기억해요.'],
     ['한 프롬프트에서만 쓰기', '맨 위의 연결 저장을 누르면¦지금 프롬프트에서만 들어가요.\n다른 프롬프트에서 연결하기를 누르면¦두 곳 다 들어가요.\n연결 풀기를 누르면¦다시 어디서든 들어가요.'],
@@ -544,7 +559,8 @@ async function findPlaces(items, direct = false) {
         items.forEach((it, i) => {
             const hit = list.find((x) => Number(x.snippet) === i + 1);
             const index = Number(hit?.index) - 1;
-            if (!order[index]) {
+            const depth = hit?.index == null && hit?.depth != null && /^\d{1,2}$/.test(String(hit.depth)) ? Number(hit.depth) : null;
+            if (!order[index] && depth === null) {
                 failed.set(it.id, 'AI가 목록에 없는 자리를 골랐어요');
                 return;
             }
@@ -553,8 +569,8 @@ async function findPlaces(items, direct = false) {
             it[box] = {
                 ...it[box],
                 [preset]: {
-                    anchor: order[index].identifier,
-                    anchorName: names[index],
+                    anchor: depth === null ? order[index].identifier : DEPTH + depth,
+                    anchorName: depth === null ? names[index] : '',
                     where: hit.where === 'before' ? 'before' : 'after',
                     reason: String(hit.reason ?? '').slice(0, 120),
                     by,
@@ -697,6 +713,7 @@ function placeText(it) {
     const id = resolveAnchorId(order, pl) ?? END;
     if (id === START) return '맨 처음';
     if (id === END) return '맨 끝';
+    if (ownDepth(id) !== null) return `채팅 속 깊이 ${ownDepth(id)}`;
     const depth = depthOf(id);
     return `“${promptName(id)}” 바로 ${pl.where === 'before' ? '위' : '아래'}${depth ? ` (깊이 ${depth.depth})` : ''}`;
 }
@@ -709,8 +726,9 @@ function proposalHtml(it) {
     try {
         return `<div class="jg-proposal">
                     <div class="jg-by">${modelPill(pl.by)}<b>${pl.by ? `${josa(pl.by)} ` : 'AI가 '}추천하는 명당✨️</b></div>
-                    <div>${wrap(esc(placeText(it)).replace('” 바로','”¦바로'))}<small>${esc(pl.reason)}</small></div>
+                    <div><span class="jg-place">${wrap(esc(placeText(it)).replace('” 바로','”¦바로'))}</span><small>${esc(pl.reason)}</small></div>
                     ${nearbyHtml(it, '적용하면 이 자리에 들어가요')}
+                    ${ownDepth(pl.anchor) === null ? '' : depthField(ownDepth(pl.anchor))}
                     <button type="button" class="jg-btn jg-apply"><i class="fa-solid fa-check"></i> 이 자리에 적용하기</button>
                 </div>`;
     } finally {
@@ -725,6 +743,14 @@ function nearbyHtml(it, title = '') {
     const list = buildList(order, items).order;
     const at = list.findIndex((e) => e.identifier === PREFIX + it.id);
     if (at < 0) return '';
+    const live = it.enabled && it.text.trim() && linkedHere(it) && !S().off;
+    const head = `<p>${title || (live ? '지금 이 자리에 들어가요' : '적용하면 이 자리에 들어가요')}</p>`;
+    const depth = ownDepth(getPlacement(it.id).anchor);
+    if (depth !== null) {
+        const me = `<div class="me"><span>▶</span>${esc(it.name || '이름 없음')}</div>`;
+        const rest = depth ? `<div><span>↓</span>마지막 메시지 ${depth}개</div>` : '';
+        return `<div class="jg-nearby">${head}<div><span>↑</span>${depth ? '그 전 대화' : '지금까지의 대화'}</div>${me}${rest}</div>`;
+    }
     const from = Math.max(0, at - 2);
     const rows = list.slice(from, at + 3).map((e, i) => {
         const me = from + i === at;
@@ -732,8 +758,7 @@ function nearbyHtml(it, title = '') {
         const name = own ? S().items.find((x) => PREFIX + x.id === e.identifier)?.name : promptName(e.identifier);
         return `<div class="${me ? 'me' : ''} ${e.enabled === false ? 'dim' : ''}"><span>${from + i + 1}</span>${esc(name || '이름 없음')}${e.enabled === false ? ' (꺼짐)' : ''}</div>`;
     });
-    const live = it.enabled && it.text.trim() && linkedHere(it) && !S().off;
-    return `<div class="jg-nearby"><p>${title || (live ? '지금 이 자리에 들어가요' : '적용하면 이 자리에 들어가요')}</p>${rows.join('')}</div>`;
+    return `<div class="jg-nearby">${head}${rows.join('')}</div>`;
 }
 
 /* ---------- 실제로 들어갔는지 확인 ---------- */
@@ -986,8 +1011,14 @@ function injectStyle() {
         #jogak_quick .jgq-item{padding-left:8px}
         #jogak_quick .jgq-body{padding-left:0}
         .jg-proposal{grid-column:1 / -1;display:flex;flex-direction:column;gap:9px;padding:13px;border:1px solid var(--jg-tone);border-radius:14px;background:var(--jg-field);font-size:13px;line-height:1.5;word-break:keep-all;overflow-wrap:anywhere}
+        .jg-depth{display:flex;align-items:center;gap:8px}
+        #jogak_panel .jg-depth input{width:84px;margin:0;text-align:center;font-weight:600;appearance:textfield;-moz-appearance:textfield}
+        .jg-depth input::-webkit-inner-spin-button,.jg-depth input::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}
+        #jogak_panel .jg-depth button{flex:none;width:44px;height:42px;margin:0;padding:0;border:1px solid var(--jg-line);border-radius:12px;background:var(--jg-piece);color:var(--jg-ink);font:inherit;font-size:18px;cursor:pointer}
+        #jogak_panel .jg-spot-depth{grid-column:1 / -1}
         .jg-by{display:flex;align-items:center;flex-wrap:wrap;gap:6px 4px;font-size:14px}
         #jogak_panel :is(.jg-on,.jg-note.full){grid-column:1 / -1}
+        #jogak_panel .jg-on.jg-off{border:1px solid var(--jg-line);background:var(--jg-piece);color:var(--jg-ink);box-shadow:none;font-weight:500}
         .jg-proposal small{display:block;font-size:12px}
         .jg-proposal .jg-model{margin-top:0;font-size:13px}
         :is(#jogak_panel,#jogak_quick) :is(.jg-apply,.jg-on){align-self:stretch;flex:none;min-height:44px;border-color:transparent;background:var(--jg-sea);color:var(--jg-on-sea);font-weight:600;font-size:14px;box-shadow:inset 0 1px 0 rgba(255,255,255,.5)}
@@ -1092,7 +1123,27 @@ function anchorOptionsHtml(order, selected) {
         parts.push(opt(e.identifier, nm + (e.enabled === false ? ' (꺼짐)' : ''), nm));
     }
     parts.push(opt(END, '⏬ 맨 끝'));
+    parts.push(opt(ownDepth(selected) === null ? `${DEPTH}4` : selected, '💬 채팅 속 깊이로'));
     return parts.join('');
+}
+
+// 깊이를 직접 고치는 칸
+const depthField = (n) => `<div class="jg-field full">
+                    <span class="jg-label">${wrap('깊이¦(0이 맨 마지막, 클수록 위로 가요)')}</span>
+                    <div class="jg-depth">
+                        <button type="button" data-step="-1" aria-label="깊이 줄이기">−</button>
+                        <input type="number" class="text_pole" data-field="depth" min="0" max="999" step="1" inputmode="numeric" aria-label="깊이" value="${n}">
+                        <button type="button" data-step="1" aria-label="깊이 늘리기">+</button>
+                    </div>
+                </div>`;
+
+// AI가 정한 깊이도 숫자만 바꿀 수 있다 (추천 중이면 추천을, 적용했으면 적용한 자리를 고친다)
+function setDepth(it, depth) {
+    const anchor = DEPTH + depth;
+    checks.delete(it.id);
+    if (!it.auto) return setPlacement(it.id, { anchor, anchorName: '' });
+    const box = proposalOf(it) ? it.proposals : foundPlacement(it) ? it.autoPlacements : null;
+    if (box) box[currentPreset()] = { ...box[currentPreset()], anchor, anchorName: '' };
 }
 
 function spotHtml(it, order) {
@@ -1103,10 +1154,12 @@ function spotHtml(it, order) {
     const found = foundPlacement(it);
     const id = found && resolveAnchorId(order, found);
     const now = id
-        ? `<b>${esc(promptName(id))}</b> 바로 ${found.where === 'before' ? '위' : '아래'}${depthOf(id) ? ` · 깊이 ${depthOf(id).depth}` : ''}`
+        ? ownDepth(id) !== null ? `<b class="jg-place">채팅 속 깊이 ${ownDepth(id)}</b>` : `<b>${esc(promptName(id))}</b> 바로 ${found.where === 'before' ? '위' : '아래'}${depthOf(id) ? ` · 깊이 ${depthOf(id).depth}` : ''}`
         : '';
     if (failed.has(it.id)) return box('fa-triangle-exclamation', '자리를 찾지 못했어요', `${esc(failed.get(it.id))}<br>${now ? `그동안은 ${now}에 들어가요` : wrap('그동안은 정해 둔 자리나¦맨 끝에 들어가요')}`);
-    if (now) return box(it.enabled ? 'fa-circle-check' : 'fa-location-dot', it.enabled ? `적용됨 · ${now}` : `정해 둔 자리: ${now}`, `${esc(found.reason)}${found.sign && found.sign !== signOf(it) ? '<br><b>찾은 뒤에 내용이 바뀌었어요.<br>다시 찾아 주세요.</b>' : ''}`, modelPill(found.by)) + (it.enabled ? '' : '<button type="button" class="jg-btn jg-on"><i class="fa-solid fa-check"></i> 이 자리에 적용하기</button>');
+    if (now) return (ownDepth(id) === null ? '' : `<div class="jg-spot-depth">${depthField(ownDepth(id))}</div>`) + box(it.enabled ? 'fa-circle-check' : 'fa-location-dot', it.enabled ? `적용됨 · ${now}` : `정해 둔 자리: ${now}`, `${esc(found.reason)}${found.sign && found.sign !== signOf(it) ? '<br><b>찾은 뒤에 내용이 바뀌었어요.<br>다시 찾아 주세요.</b>' : ''}`, modelPill(found.by)) + (it.enabled
+        ? '<button type="button" class="jg-btn jg-on jg-off">적용 끄기</button>'
+        : '<button type="button" class="jg-btn jg-on"><i class="fa-solid fa-check"></i> 이 자리에 적용하기</button>');
     return box('fa-location-dot', wrap('아직 이 프롬프트에서¦자리를 안 찾았어요'), wrap('찾은 다음 적용하기를 눌러야¦그 자리로 들어가요.\n그 전에는 정해 둔 자리나¦맨 끝에 들어가요.'));
 }
 
@@ -1206,7 +1259,7 @@ function bodyHtml(it) {
     const pl = getPlacement(it.id);
     const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX));
     const resolved = resolveAnchorId(order, pl);
-    const whereDisabled = resolved === null || resolved === START || resolved === END;
+    const whereDisabled = resolved === null || isFixed(resolved);
     const roleOpt = (r) => `<option value="${r}" ${it.role === r ? 'selected' : ''}>${r}</option>`;
     const presets = it.positionPresets || [];
     const auto = !!it.auto;
@@ -1243,6 +1296,7 @@ function bodyHtml(it) {
                     <span class="jg-label">위치 기준 항목</span>
                     <select class="text_pole" data-field="anchor" ${order.length ? '' : 'disabled'}>${anchorOptionsHtml(order, resolved)}</select>
                 </div>
+                ${ownDepth(resolved) === null ? '' : depthField(ownDepth(resolved))}
                 ${missing ? `<div class="jg-note">이 프롬프트에는 ${pl.anchorName ? `“${esc(pl.anchorName)}” 항목이` : '정해 둔 기준 항목이'} 없어서 맨 끝에 넣어요.<br>${wrap('여기서 다시 고르면¦이 프롬프트에만 따로 기억해요.')}</div>` : ''}
                 <label class="jg-field full">
                     <span class="jg-label">저장해 둔 위치</span>
@@ -1626,7 +1680,9 @@ function buildUI() {
         drawFold();
     });
 
-    $('#jogak_list').on('input change', '[data-field]', function () {
+    $('#jogak_list').on('input change', '[data-field]', function (e) {
+        // 글 칸을 나갈 때 오는 change로 버튼을 다시 그리면, 그때 누른 버튼이 씹힌다
+        if (e.type === 'change' && !this.matches('select')) return;
         const $card = $(this).closest('.jg-card');
         const id = $card.attr('data-id');
         const it = S().items.find((x) => x.id === id);
@@ -1638,10 +1694,14 @@ function buildUI() {
                 anchor: this.value,
                 anchorName: $(this).find(':selected').attr('data-name') || '',
             });
-            const fixed = this.value === START || this.value === END;
+            const fixed = isFixed(this.value);
             $card.find('[data-field="where"]').prop('disabled', fixed);
             $card.find('.jg-note').remove();
             checks.delete(id);
+        } else if (f === 'depth') {
+            if (!/^\d{1,3}$/.test(this.value)) return;
+            setDepth(it, Number(this.value));
+            $card.find('.jg-place').text(`채팅 속 깊이 ${Number(this.value)}`);
         } else if (f === 'where') {
             setPlacement(id, { where: this.value });
         } else {
@@ -1649,20 +1709,37 @@ function buildUI() {
             if (f === 'text') $card.find('.jg-put').replaceWith(putHtml(it));
             if (it.auto && (f === 'text' || f === 'wish')) {
                 const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX));
-                $card.find('.jg-on').remove();
+                $card.find('.jg-on, .jg-spot-depth').remove();
                 $card.find('.jg-spot').replaceWith(spotHtml(it, order));
             }
         }
-        if (f === 'anchor' || f === 'where') {
+        if (f === 'anchor' && ($card.find('[data-field="depth"]').length > 0) !== (ownDepth(this.value) !== null)) {
+            checks.delete(id);
+            redrawCard(it); // 깊이 칸이 생기거나 없어진다
+        } else if (f === 'anchor' || f === 'where' || f === 'depth') {
             checks.delete(id);
             $card.children('.jg-check').remove();
             $card.children('.jg-card-head').after(checkHtml(it));
-            $card.find('.jg-nearby').replaceWith(nearbyHtml(it));
+            if (it.auto && proposalOf(it)) trial = { id: it.id, pl: proposalOf(it) };
+            $card.find('.jg-nearby').replaceWith(nearbyHtml(it, trial ? '적용하면 이 자리에 들어가요' : ''));
+            trial = null;
         drawLinkBar();
         }
         saveSoon();
         refreshPreview();
         drawMenu();
+    });
+
+    $('#jogak_list').on('click', '[data-step]', function () {
+        const $input = $(this).closest('.jg-depth').find('input');
+        $input.val(Math.min(999, Math.max(0, (Number($input.val()) || 0) + Number(this.dataset.step)))).trigger('input');
+    });
+    // 숫자를 지우고 나가면 원래 깊이로 되돌린다
+    $('#jogak_list').on('focusout', '[data-field="depth"]', function () {
+        const it = itemOf(this);
+        const pl = it && ((it.auto && (proposalOf(it) || foundPlacement(it))) || getPlacement(it.id));
+        const now = pl ? ownDepth(pl.anchor) : null;
+        if (now !== null && String(now) !== this.value) this.value = now;
     });
 
     const itemOf = (el) => S().items.find((x) => x.id === $(el).closest('.jg-card').attr('data-id'));
@@ -1729,7 +1806,9 @@ function buildUI() {
 
     $('#jogak_list').on('click', '.jg-on', function () {
         const it = itemOf(this);
-        if (it) turnOn(it);
+        if (!it) return;
+        if (this.classList.contains('jg-off')) setEnabled(it, false);
+        else turnOn(it);
     });
     $('#jogak_list').on('click', '.jg-apply', function () {
         const it = itemOf(this);

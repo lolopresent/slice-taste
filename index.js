@@ -99,9 +99,15 @@ function applyProposal(it) {
     it.autoPlacements = { ...it.autoPlacements, [currentPreset()]: pl };
     delete it.proposals[currentPreset()];
     checks.delete(it.id);
-    saveSoon();
-    redrawCard(it);
-    refreshPreview();
+    turnOn(it);
+}
+
+// 자리를 정한 조각을 바로 켠다. 다른 프롬프트에만 연결돼 있으면 여기도 연결한다
+function turnOn(it) {
+    it.enabled = true;
+    if (!linkedHere(it)) it.presets = [...it.presets, currentPreset()];
+    afterLink(it);
+    drawReview();
 }
 
 let trial = null; // 적용하면 어떻게 되는지 미리 보여 줄 때만 잠깐 쓴다
@@ -313,14 +319,16 @@ function modelPill(label) {
     return name ? `<span class="jg-model" title="${esc(name)}"><i></i><span>${esc(name)}</span></span>` : '';
 }
 
+// 모델 이름 뒤에 붙는 '이/가' (sonnet이, chat이, flash가, pro가)
+const josa = (name) => (/(net|chat|ok|[lmn]|ng|[013678])$/i.test(String(name).trim()) ? '이' : '가');
+
 function finderLabel() {
     const profile = finderProfiles().find((p) => p.id === S().finder);
     return (profile ? profile.model || profile.name : chatModel()) || '채팅과 같은 연결';
 }
 
-// 켜진 토글의 내용 전체 (이름만 보기로 바꾸면 빈 문자열)
-function presetContents(order, always = false) {
-    if (S().finderNamesOnly && !always) return '';
+// 켜진 토글의 내용 전체
+function presetContents(order) {
     return order.map((e, i) => {
         const p = (oai_settings.prompts || []).find((x) => x.identifier === e.identifier);
         if (e.enabled === false || !p || p.marker || !p.content?.trim()) return '';
@@ -328,14 +336,22 @@ function presetContents(order, always = false) {
     }).filter(Boolean).join('\n');
 }
 
+function promptRows(order) {
+    return order.map((e, i) => {
+        const p = (oai_settings.prompts || []).find((x) => x.identifier === e.identifier);
+        const depth = depthOf(e.identifier);
+        return `${i + 1} | ${e.enabled === false ? 'off' : 'on'} | ${depth ? `depth ${depth.depth}` : p?.marker ? 'header' : 'sequence'} | ${p?.role || 'system'} | ${promptName(e.identifier)}`;
+    });
+}
+
+// 대략 몇 토큰을 읽는지 (목록 + 내용)
 let tokenMemo = {};
 function presetTokens() {
     const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX));
-    const byId = new Map((oai_settings.prompts || []).map((x) => [x.identifier, x]));
-    const on = order.filter((e) => e.enabled !== false).map((e) => byId.get(e.identifier)).filter((x) => x && !x.marker);
-    const key = `${currentPreset()}|${on.map((x) => x.content?.length ?? 0).join()}`;
+    const sizes = new Map((oai_settings.prompts || []).map((x) => [x.identifier, x.content?.length ?? 0]));
+    const key = `${currentPreset()}|${order.map((e) => (e.enabled === false ? '-' : sizes.get(e.identifier))).join()}`;
     if (tokenMemo.key !== key) {
-        const text = on.map((x) => x.content ?? '').join('\n');
+        const text = `${promptRows(order).join('\n')}\n${presetContents(order)}`;
         const wide = (text.match(/[^\x00-\x7f]/g) || []).length;
         const count = (text.length - wide) / 4 + wide / 1.3;
         tokenMemo = { key, text: count < 1000 ? '1,000토큰 이하' : `약 ${(Math.round(count / 100) * 100).toLocaleString()}토큰` };
@@ -396,11 +412,7 @@ async function findPlaces(items) {
     const by = finderLabel();
     const signs = items.map(signOf);
     const names = order.map((e) => promptName(e.identifier));
-    const rows = order.map((e, i) => {
-        const p = oai_settings.prompts.find((x) => x.identifier === e.identifier);
-        const depth = depthOf(e.identifier);
-        return `${i + 1} | ${e.enabled === false ? 'off' : 'on'} | ${depth ? `depth ${depth.depth}` : p?.marker ? 'header' : 'sequence'} | ${p?.role || 'system'} | ${names[i]}`;
-    });
+    const rows = promptRows(order);
     const contents = presetContents(order);
     const snippets = items.map((it, i) => JSON.stringify({
         snippet: i + 1, name: it.name, role: it.role, wish: it.wish?.trim() || undefined, text: it.text.slice(0, 8000),
@@ -456,7 +468,7 @@ function findForNewPreset() {
             && (!foundPlacement(it) || resolveAnchorId(order, foundPlacement(it)) === null));
         findPlaces(items).then(() => {
             const ready = items.filter(proposalOf).length;
-            if (ready) toastr.info(`조각 ${ready}개의 자리를 찾았어요. 조각 프롬 퍼즐에서 정하기를 누르면 그 자리로 들어가요.`, '🧩 조각 프롬 퍼즐');
+            if (ready) toastr.info(`조각 ${ready}개의 자리를 찾았어요. 조각 프롬 퍼즐에서 적용하기를 누르면 그 자리로 들어가요.`, '🧩 조각 프롬 퍼즐');
         });
     }, 1500);
 }
@@ -486,7 +498,7 @@ async function runReview() {
         const snippets = items.map((it, i) => JSON.stringify({ snippet: i + 1, name: it.name, text: it.text.slice(0, 8000) }));
         const rows = order.map((e, i) => (e.enabled === false ? '' : `${i + 1} | ${names[i]}`)).filter(Boolean);
         const reply = String(await askFinder(
-            maskMacros(`SNIPPETS\n${snippets.join('\n')}\n\nPROMPT LIST\n${rows.join('\n')}\n\nPROMPT CONTENTS\n${presetContents(order, true)}`),
+            maskMacros(`SNIPPETS\n${snippets.join('\n')}\n\nPROMPT LIST\n${rows.join('\n')}\n\nPROMPT CONTENTS\n${presetContents(order)}`),
             CHECK_PROMPT,
         ) ?? '').replace(/<think(?:ing)?>[\s\S]*?<\/think(?:ing)?>/gi, '');
         const list = JSON.parse(reply.slice(reply.indexOf('{'), reply.lastIndexOf('}') + 1)).issues;
@@ -572,11 +584,10 @@ function proposalHtml(it) {
     trial = { id: it.id, pl };
     try {
         return `<div class="jg-proposal">
-                    <b>AI가 찾은 자리예요. 여기에 넣을까요?</b>
+                    <div class="jg-by">${modelPill(pl.by)}<b>${pl.by ? `${josa(pl.by)} ` : 'AI가 '}추천하는 명당✨️</b></div>
                     <div>${esc(placeText(it))}<small>${esc(pl.reason)}</small></div>
-                    ${modelPill(pl.by)}
-                    ${nearbyHtml(it, '정하면 이 자리에 들어가요')}
-                    <button type="button" class="jg-btn jg-apply"><i class="fa-solid fa-check"></i> 이 자리로 정하기</button>
+                    ${nearbyHtml(it, '적용하면 이 자리에 들어가요')}
+                    <button type="button" class="jg-btn jg-apply"><i class="fa-solid fa-check"></i> 이 자리에 적용하기</button>
                 </div>`;
     } finally {
         trial = null;
@@ -798,6 +809,7 @@ function injectStyle() {
         :is(#jogak_panel,#jogak_quick) .jg-put.empty{color:var(--jg-sub);border-style:dashed}
         #jogak_panel .jg-toolbar{display:flex;flex-wrap:wrap;gap:4px}
         #jogak_panel #jogak_add{display:flex;align-items:center;justify-content:center;gap:7px;width:100%;min-height:46px;border-radius:14px;border:1px solid transparent;background:var(--jg-sea);color:var(--jg-on-sea);font-size:15px;box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 4px 12px rgba(112,88,44,.24)}
+        #jogak_version{margin-left:8px;font-size:12px;font-weight:400;opacity:.6}
         .jg-top{display:flex;align-items:center;gap:8px}
         .jg-now{flex:1;min-width:0;display:flex;flex-direction:column;align-items:flex-start;gap:4px}
         #jogak_panel .jg-now .jg-pill{max-width:100%;box-sizing:border-box;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -838,10 +850,11 @@ function injectStyle() {
         #jogak_quick .jgq-item{padding-left:8px}
         #jogak_quick .jgq-body{padding-left:0}
         .jg-proposal{grid-column:1 / -1;display:flex;flex-direction:column;gap:9px;padding:13px;border:1px solid var(--jg-tone);border-radius:14px;background:var(--jg-field);font-size:13px;line-height:1.5;word-break:keep-all;overflow-wrap:anywhere}
-        .jg-proposal>b{font-size:14px}
+        .jg-by{display:flex;align-items:center;flex-wrap:wrap;gap:6px 4px;font-size:14px}
+        #jogak_panel :is(.jg-on,.jg-note.full){grid-column:1 / -1}
         .jg-proposal small{display:block;font-size:12px}
-        .jg-proposal .jg-model{margin-top:0}
-        :is(#jogak_panel,#jogak_quick) .jg-apply{align-self:stretch;flex:none;min-height:44px;border-color:transparent;background:var(--jg-sea);color:var(--jg-on-sea);font-weight:600;font-size:14px;box-shadow:inset 0 1px 0 rgba(255,255,255,.5)}
+        .jg-proposal .jg-model{margin-top:0;font-size:13px}
+        :is(#jogak_panel,#jogak_quick) :is(.jg-apply,.jg-on){align-self:stretch;flex:none;min-height:44px;border-color:transparent;background:var(--jg-sea);color:var(--jg-on-sea);font-weight:600;font-size:14px;box-shadow:inset 0 1px 0 rgba(255,255,255,.5)}
         #jogak_panel small{color:var(--jg-sub);opacity:1}
         #jogak_panel .jg-title{flex:1;min-width:0}
         #jogak_panel .jg-title .jg-name{width:100%;box-sizing:border-box;margin:0}
@@ -950,15 +963,15 @@ function spotHtml(it, order) {
     if (!finding.has(it.id) && !failed.has(it.id) && proposalOf(it)) return proposalHtml(it);
     const box = (icon, main, sub = '', tail = '') =>
         `<div class="jg-spot"><i class="fa-solid ${icon}"></i><div>${main}${sub ? `<small>${sub}</small>` : ''}${tail}</div></div>`;
-    if (finding.has(it.id)) return box('fa-spinner fa-spin', S().finderNamesOnly ? '자리를 찾고 있어요' : '프롬프트를 다 읽고 자리를 찾고 있어요', '', modelPill(finderLabel()));
+    if (finding.has(it.id)) return box('fa-spinner fa-spin', '프롬프트를 읽고 자리를 찾고 있어요', '', modelPill(finderLabel()));
     const found = foundPlacement(it);
     const id = found && resolveAnchorId(order, found);
     const now = id
         ? `<b>${esc(promptName(id))}</b> 바로 ${found.where === 'before' ? '위' : '아래'}${depthOf(id) ? ` · 깊이 ${depthOf(id).depth}` : ''}`
         : '';
     if (failed.has(it.id)) return box('fa-triangle-exclamation', '자리를 찾지 못했어요', `${esc(failed.get(it.id))}<br>${now ? `그동안은 ${now}에 들어가요` : '그동안은 정해 둔 자리나 맨 끝에 들어가요'}`);
-    if (now) return box('fa-circle-check', `정한 자리: ${now}`, `${esc(found.reason)}${found.sign && found.sign !== signOf(it) ? '<br><b>찾은 뒤에 내용이 바뀌었어요. 다시 찾아 주세요.</b>' : ''}`, modelPill(found.by));
-    return box('fa-location-dot', '아직 이 프롬프트에서 자리를 안 찾았어요', '찾은 다음 정하기를 눌러야 그 자리로 가요. 그 전에는 정해 둔 자리나 맨 끝에 들어가요');
+    if (now) return box(it.enabled ? 'fa-circle-check' : 'fa-location-dot', it.enabled ? `적용됨 · ${now}` : `정해 둔 자리: ${now}`, `${esc(found.reason)}${found.sign && found.sign !== signOf(it) ? '<br><b>찾은 뒤에 내용이 바뀌었어요. 다시 찾아 주세요.</b>' : ''}`, modelPill(found.by)) + (it.enabled ? '' : '<button type="button" class="jg-btn jg-on"><i class="fa-solid fa-check"></i> 이 자리에 적용하기</button>');
+    return box('fa-location-dot', '아직 이 프롬프트에서 자리를 안 찾았어요', '찾은 다음 적용하기를 눌러야 그 자리로 들어가요. 그 전에는 정해 둔 자리나 맨 끝에 들어가요');
 }
 
 function autoHtml(it, order) {
@@ -966,7 +979,6 @@ function autoHtml(it, order) {
     const options = profiles.map((p) =>
         `<option value="${esc(p.id)}" ${p.id === S().finder ? 'selected' : ''}>${esc(profileLabel(p))}</option>`).join('');
     const model = chatModel();
-    const reading = S().finderNamesOnly ? '' : presetTokens();
     return `
                 <label class="jg-field full">
                     <span class="jg-label">프롬프트를 읽고 자리를 찾아 줄 AI</span>
@@ -977,19 +989,13 @@ function autoHtml(it, order) {
                     <span class="jg-label">원하는 자리 (비워 두면 알아서 찾아요)</span>
                     <input type="text" class="text_pole" data-field="wish" value="${esc(it.wish ?? '')}" placeholder="예: 문체 토글 쪽에">
                 </label>
-                <label class="jg-field full">
-                    <span class="jg-label">읽는 범위</span>
-                    <select class="text_pole jg-scope">
-                        <option value="">켜진 토글 내용까지 전부 (정확해요)</option>
-                        <option value="names" ${S().finderNamesOnly ? 'selected' : ''}>토글 이름만 (토큰 절약)</option>
-                    </select>
-                </label>
                 ${spotHtml(it, order)}
                 <button type="button" class="jg-btn ${proposalOf(it) ? '' : 'primary'} jg-find" ${finding.has(it.id) ? 'disabled' : ''}><i class="fa-solid fa-wand-magic-sparkles"></i> ${foundPlacement(it) || proposalOf(it) ? '다시 찾기' : '자리 찾기'}</button>
+                <div class="jg-note full">찾을 때만 켜진 토글을 읽어요 · ${presetTokens()}</div>
                 <label class="jg-always">
                     <span class="jg-always-text">
                         <b>새 프롬프트에서도 알아서 찾기</b>
-                        <small>처음 쓰는 프롬프트에서 한 번 찾아 두고, 정하기를 누르면 그 자리로 가요${reading ? ` · 한 번에 ${reading}` : ''}</small>
+                        <small>처음 쓰는 프롬프트에서 한 번 찾아 두고, 적용하기를 누르면 그 자리로 들어가요</small>
                     </span>
                     <span class="jg-switch">
                         <input type="checkbox" class="jg-autofind" ${S().noAutoFind ? '' : 'checked'}>
@@ -1046,7 +1052,7 @@ function linkAll(on) {
 }
 
 const linkedNames = (it) => `“${it.presets[0]}”${it.presets.length > 1 ? ` 외 ${it.presets.length - 1}개` : ''}`;
-const linkTag = (it) => it.presets?.length && linkedHere(it)
+const linkTag = (it) => it.enabled && it.presets?.length && linkedHere(it)
     ? `<div class="jg-tag"><i class="fa-solid fa-link"></i><span>${esc(linkedNames(it))}에 연결됨</span></div>` : '';
 
 function linkHtml(it) {
@@ -1354,7 +1360,7 @@ function buildUI() {
     <div class="jogak-prom-settings">
         <div class="inline-drawer">
             <div class="inline-drawer-toggle inline-drawer-header" id="jogak_header">
-                <b>🧩 조각 프롬 퍼즐</b>
+                <b>🧩 조각 프롬 퍼즐<small id="jogak_version"></small></b>
                 <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
             </div>
             <div class="inline-drawer-content">
@@ -1382,6 +1388,11 @@ function buildUI() {
         </div>
     </div>`;
     $('#extensions_settings2').append(html);
+    // 버전은 manifest.json에서 읽는다
+    fetch(new URL('./manifest.json', import.meta.url), { cache: 'no-cache' })
+        .then((res) => res.json())
+        .then(({ version }) => $('#jogak_version').text(`v${version}`))
+        .catch(() => {});
     renderList();
 
     // 빈 창이 먼저 열리지 않게, 여는 버튼을 누른 순간 내용부터 채운다
@@ -1479,6 +1490,7 @@ function buildUI() {
             if (f === 'text') $card.find('.jg-put').replaceWith(putHtml(it));
             if (it.auto && (f === 'text' || f === 'wish')) {
                 const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX));
+                $card.find('.jg-on').remove();
                 $card.find('.jg-spot').replaceWith(spotHtml(it, order));
             }
         }
@@ -1552,12 +1564,10 @@ function buildUI() {
         if (this.checked) findForNewPreset();
     });
 
-    $('#jogak_list').on('change', '.jg-scope', function () {
-        S().finderNamesOnly = this.value === 'names';
-        saveSettingsDebounced();
-        S().items.filter((it) => it.auto).forEach(redrawCard);
+    $('#jogak_list').on('click', '.jg-on', function () {
+        const it = itemOf(this);
+        if (it) turnOn(it);
     });
-
     $('#jogak_list').on('click', '.jg-apply', function () {
         const it = itemOf(this);
         if (it) applyProposal(it);
@@ -1654,11 +1664,14 @@ function pressPut(it) {
 function setEnabled(it, enabled) {
     it.enabled = enabled;
     saveSoon();
-    if (panelOpen()) {
+    if (it.auto && !it.collapsed) { // 자리 안내의 적용됨 표시도 같이 바뀐다
+        redrawCard(it);
+        drawLinkBar();
+    } else if (panelOpen()) {
         const $card = $('#jogak_list .jg-card').filter((_, el) => el.dataset.id === it.id);
         $card.toggleClass('off', !enabled || !linkedHere(it)).find('.jg-put').replaceWith(putHtml(it));
-        $card.children('.jg-check').remove();
-        $card.children('.jg-card-head').after(checkHtml(it));
+        $card.children('.jg-check, .jg-tag').remove();
+        $card.children('.jg-card-head').after(checkHtml(it) + linkTag(it));
         $card.find('.jg-nearby').replaceWith(nearbyHtml(it));
         drawLinkBar();
     } else dirty = true;
@@ -1809,6 +1822,9 @@ jQuery(() => {
     extension_settings[MODULE] = { items: [], placements: {}, ...saved };
     if (!Array.isArray(S().items)) S().items = [];
     if (!S().placements || typeof S().placements !== 'object') S().placements = {};
+
+    delete S().finderNamesOnly;
+    delete S().finderScope;
 
     // 추가만 누르고 아무것도 안 적은 빈 조각은 치운다
     const kept = S().items.filter((it) => it.text?.trim() || (it.name && it.name !== '새 조각프롬'));

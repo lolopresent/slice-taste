@@ -828,7 +828,7 @@ function finishCheck(total, missed) {
     // 빠진 조각이 있을 때만, 어떤 조각인지 이름까지 알린다
     if (missToast) toastr.clear(missToast);
     missToast = undefined;
-    if (missed) {
+    if (missed && !S().muteMissed) {
         const names = missedItems().map((it) => `“${it.name || '이름 없음'}”`);
         const who = names.length > 3 ? `${names.slice(0, 3).join(', ')} 외 ${names.length - 3}개` : names.join(', ');
         missToast = toastr.warning(`이번 답변에 안 들어간 조각이 있어요: ${who}`, '🧩 조각 프롬 퍼즐', { escapeHtml: true, timeOut: 6000 });
@@ -1121,6 +1121,7 @@ function injectStyle() {
         #jogak_panel .jg-mode .jg-seg{flex:1}
         #jogak_panel .jg-mode .jg-seg button{min-height:34px}
         #jogak_quick .jgq-all{border-bottom:0;padding:16px 18px 8px}
+        #jogak_quick .jgq-all.jgq-alarm{padding-top:2px;padding-bottom:12px}
         #jogak_quick .jgq-list{display:flex;flex-direction:column;gap:7px;padding:4px 12px 12px}
         #jogak_quick .jgq-list>*{flex:none}
         #jogak_quick .jgq-foot{border-top:1px solid var(--jg-line)}
@@ -1993,6 +1994,7 @@ function openQuick() {
     const dialog = $(`
         <dialog id="jogak_quick" aria-label="조각 프롬 켜고 끄기">
             <label class="jgq-row jgq-all"><span>조각 프롬 전체<small>${wrap('끄면 아래 설정은 그대로 두고¦모두 쉬어요')}</small></span>${sw('data-all', !S().off)}</label>
+            <label class="jgq-row jgq-all jgq-alarm"><span>빠지면 알림<small>${wrap('안 들어간 조각이 있을 때¦화면에 알려 줘요')}</small></span>${sw('data-alarm', !S().muteMissed)}</label>
             <div class="jgq-list ${S().off ? 'off' : ''}">${listHtml()}</div>
             <div class="jgq-foot"><button type="button" class="jg-btn primary" data-add><i class="fa-solid fa-plus"></i> 추가</button><button type="button" class="jg-btn" data-close>닫기</button></div>
         </dialog>`.trim())[0];
@@ -2063,6 +2065,12 @@ function openQuick() {
         if (edited) renderList();
     });
     dialog.addEventListener('change', (e) => {
+        if (e.target.matches('[data-alarm]')) {
+            S().muteMissed = !e.target.checked;
+            if (S().muteMissed && missToast) toastr.clear(missToast);
+            saveSettingsDebounced();
+            return;
+        }
         if (e.target.matches('[data-all]')) {
             S().off = !e.target.checked;
             dialog.querySelector('.jgq-list').classList.toggle('off', S().off);

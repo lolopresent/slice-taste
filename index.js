@@ -26,6 +26,16 @@ function esc(str) {
         .replace(/"/g, '&quot;');
 }
 
+// 내용이 달라졌을 때만 화면을 바꾼다. 같은 걸 다시 그리면 글자 하나 칠 때마다 실리 전체의 모양을 새로 계산해서 버벅인다
+function swapHtml(el, html) {
+    if (!el) return;
+    const next = $(html.trim())[0];
+    if (!next || el.outerHTML !== next.outerHTML) $(el).replaceWith(next ?? '');
+}
+function setText(el, text) {
+    if (el && el.textContent !== text) el.textContent = text;
+}
+
 // 실리 설정 저장은 무거워서, 이어서 만지는 동안에는 모았다가 한 번만 저장한다
 let saveTimer;
 function saveSoon() {
@@ -674,7 +684,7 @@ function finderOptions() {
 
 function drawReview() {
     const $box = $('#jogak_review');
-    if (!$box.is(':visible')) return;
+    if ($box[0]?.style.display === 'none' || !$box.is(':visible')) return;
     const count = activeItems().length;
     const busy = review.state === 'busy';
     const putButton = (id, name) => {
@@ -1521,6 +1531,7 @@ function removeItem(id) {
 
 function refreshPreview() {
     const $out = $('#jogak_preview_out');
+    if (!$out[0]?.style.display || $out[0].style.display === 'none') return; // 닫혀 있으면 화면을 재 보지 않는다
     if ($out.is(':visible')) $out.html(previewHtml() || '<div>프롬프트 목록을 읽지 못했어요.</div>');
 }
 
@@ -1706,11 +1717,15 @@ function buildUI() {
             setPlacement(id, { where: this.value });
         } else {
             it[f] = String(this.value);
-            if (f === 'text') $card.find('.jg-put').replaceWith(putHtml(it));
+            if (f === 'text') swapHtml($card.find('.jg-put')[0], putHtml(it));
             if (it.auto && (f === 'text' || f === 'wish')) {
                 const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX));
-                $card.find('.jg-on, .jg-spot-depth').remove();
-                $card.find('.jg-spot').replaceWith(spotHtml(it, order));
+                const spot = spotHtml(it, order);
+                if ($card.data('spot') !== spot) { // 안내가 그대로면 다시 그리지 않는다
+                    $card.data('spot', spot);
+                    $card.find('.jg-on, .jg-spot-depth').remove();
+                    $card.find('.jg-spot').replaceWith(spot);
+                }
             }
         }
         if (f === 'anchor' && ($card.find('[data-field="depth"]').length > 0) !== (ownDepth(this.value) !== null)) {
@@ -1894,7 +1909,7 @@ function applyMode() {
     const mode = S().mode || 'auto';
     const rgb = getComputedStyle(document.body).color.match(/[\d.]+/g)?.map(Number) ?? [0, 0, 0];
     const dark = mode === 'dark' || (mode === 'auto' && (rgb[0] * 3 + rgb[1] * 6 + rgb[2]) / 10 > 140);
-    $('#jogak_panel, #jogak_quick').attr('data-jg-mode', dark ? 'dark' : 'light');
+    $('#jogak_panel, #jogak_quick').not(`[data-jg-mode=${dark ? 'dark' : 'light'}]`).attr('data-jg-mode', dark ? 'dark' : 'light');
     $('.jg-mode button').each((_, el) => $(el).toggleClass('on', el.dataset.mode === mode).attr('aria-pressed', String(el.dataset.mode === mode)));
 }
 
@@ -1925,7 +1940,7 @@ function setEnabled(it, enabled) {
 
 function drawMenu() {
     const on = activeItems().length;
-    $('#jogak_menu span').text(S().off ? '조각 프롬 퍼즐 (전체 꺼짐)' : `조각 프롬 퍼즐 (${on}개 적용됨)`);
+    setText(document.querySelector('#jogak_menu span'), S().off ? '조각 프롬 퍼즐 (전체 꺼짐)' : `조각 프롬 퍼즐 (${on}개 적용됨)`);
     $('#jogak_all_off').toggle(!!S().off);
     if (review.state !== 'busy') drawReview();
 }
@@ -2008,10 +2023,11 @@ function openQuick() {
         const it = S().items.find((x) => x.id === e.target.closest('.jgq-item')?.dataset.id);
         if (!it || !e.target.dataset.q) return;
         it[e.target.dataset.q] = e.target.value;
-        e.target.closest('.jgq-item').querySelector('.jg-put').outerHTML = putHtml(it);
+        swapHtml(e.target.closest('.jgq-item').querySelector('.jg-put'), putHtml(it));
         const label = e.target.closest('.jgq-item').querySelector('.jgq-open span');
-        label.querySelector('b').textContent = it.name || '이름 없음';
-        label.querySelector('small').innerHTML = sub(it);
+        setText(label.querySelector('b'), it.name || '이름 없음');
+        const hint = $('<small>').html(sub(it))[0];
+        if (label.querySelector('small').innerHTML !== hint.innerHTML) label.querySelector('small').replaceWith(hint);
         saveSoon();
         drawMenu();
     });

@@ -65,9 +65,19 @@ function currentPreset() {
     );
 }
 
+// 토글이 수백 개면 이름을 찾을 때마다 처음부터 뒤지는 게 느리다. 한 번 그리는 동안만 표로 만들어 쓴다
+let promptMap = null;
+function promptOf(identifier) {
+    if (!promptMap) {
+        promptMap = new Map();
+        for (const p of oai_settings.prompts || []) if (!promptMap.has(p.identifier)) promptMap.set(p.identifier, p);
+        queueMicrotask(() => { promptMap = null; });
+    }
+    return promptMap.get(identifier);
+}
+
 function promptName(identifier) {
-    const p = (oai_settings.prompts || []).find((x) => x.identifier === identifier);
-    return p?.name || identifier;
+    return promptOf(identifier)?.name || identifier;
 }
 
 // '__depth__:2' → 2, 아니면 null
@@ -79,7 +89,7 @@ function ownDepth(anchor) {
 function depthOf(identifier) {
     const own = ownDepth(identifier);
     if (own !== null) return { depth: own, order: 100 };
-    const p = (oai_settings.prompts || []).find((x) => x.identifier === identifier);
+    const p = promptOf(identifier);
     return p?.injection_position === 1 ? { depth: p.injection_depth ?? 4, order: p.injection_order ?? 100 } : null;
 }
 
@@ -106,7 +116,15 @@ const COPY_KEY = 'jogak_prom_copy';
 const packed = () => ({ type: 'jogak-prom', saved: new Date().toISOString(), items: S().items, placements: S().placements });
 
 // 이 브라우저에도 한 부 남긴다. 조각이 0개일 때는 덮어쓰지 않아서, 다 날아가도 되살릴 수 있다
+// 실리는 무엇을 만지든 설정을 저장하므로, 그때마다 쓰지 않고 잠잠해진 뒤 한 번만 쓴다
+let copyTimer;
+function keepCopySoon() {
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(keepCopy, 4000);
+}
 function keepCopy() {
+    clearTimeout(copyTimer);
+    copyTimer = undefined;
     if (!S().items.some((it) => it.text.trim())) return;
     try {
         localStorage.setItem(COPY_KEY, JSON.stringify(packed()));
@@ -471,7 +489,7 @@ function finderLabel(id = S().finder) {
 // 켜진 토글의 내용 전체
 function presetContents(order) {
     return order.map((e, i) => {
-        const p = (oai_settings.prompts || []).find((x) => x.identifier === e.identifier);
+        const p = promptOf(e.identifier);
         if (e.enabled === false || !p || p.marker || !p.content?.trim()) return '';
         return `<prompt index="${i + 1}">\n${p.content.trim()}\n</prompt>`;
     }).filter(Boolean).join('\n');
@@ -479,7 +497,7 @@ function presetContents(order) {
 
 function promptRows(order) {
     return order.map((e, i) => {
-        const p = (oai_settings.prompts || []).find((x) => x.identifier === e.identifier);
+        const p = promptOf(e.identifier);
         const depth = depthOf(e.identifier);
         return `${i + 1} | ${e.enabled === false ? 'off' : 'on'} | ${depth ? `depth ${depth.depth}` : p?.marker ? 'header' : 'sequence'} | ${p?.role || 'system'} | ${promptName(e.identifier)}`;
     });
@@ -852,12 +870,16 @@ function drawChecks() {
         dirty = true;
         return;
     }
-    $('#jogak_last').html(lastCheck || (main_api !== 'openai' ? wrap('지금 연결 방식에서는 조각이 안 들어가요.\nAPI 연결을¦Chat Completion으로 바꿔 주세요.') : '') || wrap('답변을 하나 받으면¦조각들이 잘 들어갔는지 알려 드려요.'));
+    drawLast();
     $('#jogak_list .jg-card').each((_, el) => {
         const it = S().items.find((x) => x.id === el.dataset.id);
         $(el).children('.jg-check').remove();
         if (it) $(el).children('.jg-card-head').after(checkHtml(it));
     });
+}
+
+function drawLast() {
+    $('#jogak_last').html(lastCheck || (main_api !== 'openai' ? wrap('지금 연결 방식에서는 조각이 안 들어가요.\nAPI 연결을¦Chat Completion으로 바꿔 주세요.') : '') || wrap('답변을 하나 받으면¦조각들이 잘 들어갔는지 알려 드려요.'));
 }
 
 /* ---------- 스타일 ---------- */
@@ -962,6 +984,8 @@ function injectStyle() {
         @media (max-width:1000px){body:not(.no-blur) #jogak_quick{background:var(--jg-sheet);-webkit-backdrop-filter:none;backdrop-filter:none}#jogak_quick .jgq-item{box-shadow:inset 0 1px 0 var(--jg-shine)}}
         #jogak_quick .jgq-list{-webkit-overflow-scrolling:touch}
         #jogak_panel .jg-card,#jogak_quick .jgq-item{contain:layout style}
+        /* 화면 밖 조각은 보일 때까지 그리지 않는다 */
+        #jogak_panel .jg-card{content-visibility:auto;contain-intrinsic-size:auto 56px}
         :is(#jogak_panel,#jogak_quick) :is(button,.jg-btn,label){touch-action:manipulation;-webkit-tap-highlight-color:transparent}
         :is(#jogak_panel,#jogak_quick) :is(button,.jg-btn):active{transform:scale(.97)}
         @media (prefers-reduced-transparency:reduce){body:not(.no-blur) #jogak_quick{background:var(--jg-sheet)}}
@@ -984,7 +1008,7 @@ function injectStyle() {
         #jogak_panel .jg-toolbar{display:flex;flex-wrap:wrap;gap:4px}
         #jogak_panel #jogak_add{display:flex;align-items:center;justify-content:center;gap:7px;width:100%;min-height:46px;border-radius:14px;border:1px solid transparent;background:var(--jg-sea);color:var(--jg-on-sea);font-size:15px;box-shadow:inset 0 1px 0 rgba(255,255,255,.5),0 4px 12px rgba(112,88,44,.24)}
         :is(#jogak_panel,#jogak_quick){word-break:keep-all;overflow-wrap:break-word;text-wrap:pretty}
-        :is(#jogak_panel,#jogak_quick) :is(textarea,input,select){word-break:normal}
+        :is(#jogak_panel,#jogak_quick) :is(textarea,input,select){word-break:normal;text-wrap:wrap}
         .jg-more{display:flex;justify-content:center;gap:4px}
         #jogak_panel .jg-more button{display:inline-flex;align-items:center;gap:6px;min-height:38px;margin:0;padding:0 14px;border:0;border-radius:999px;background:transparent;color:var(--jg-sub);font:inherit;font-size:13px;cursor:pointer}
         #jogak_panel .jg-more button[aria-expanded=true]{background:var(--jg-well);color:var(--jg-ink);font-weight:600}
@@ -1127,7 +1151,46 @@ function injectStyle() {
         #jogak_quick .jgq-foot{border-top:1px solid var(--jg-line)}
         #jogak_quick .jgq-foot .jg-btn{flex:1}
         #jogak_quick .jgq-foot .jg-btn.primary{background:var(--jg-solid)}
-        @media (max-width:360px){#jogak_panel .jg-tools button{width:36px;height:38px}#jogak_panel{padding:12px 8px}#jogak_panel .jg-grid{grid-template-columns:1fr}#jogak_panel .jg-card-head{gap:6px;padding:8px}:is(#jogak_panel,#jogak_quick) .jg-put{padding:0 10px}}
+        /* 좁은 화면: 화면 크기가 아니라 패널 폭을 보고 바꾼다 (PC에서 창을 줄이거나 두 칸으로 나뉠 때도 맞게) */
+        .jogak-prom-settings{container:jogak / inline-size}
+        #jogak_quick .jgq-list{container:jogak-list / inline-size}
+        @container jogak (max-width:350px){
+            #jogak_panel{padding:12px 9px;border-radius:18px}
+            #jogak_panel .jg-top{flex-direction:column;align-items:stretch;gap:9px}
+            #jogak_panel .jg-now{flex:none;flex-direction:row;align-items:center;gap:8px}
+            #jogak_panel .jg-now .jg-label{flex:none;white-space:nowrap}
+            #jogak_panel .jg-now .jg-pill{flex:0 1 auto;min-width:0}
+            #jogak_panel .jg-tools{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+            #jogak_panel .jg-tools button{width:100%;height:38px}
+            #jogak_panel .jg-card-head{gap:5px;padding:8px}
+            #jogak_panel .jg-card-head .jg-put{width:74px;font-size:12px}
+            #jogak_panel .jg-card-body{padding:0 9px 10px}
+            #jogak_panel .jg-grid{grid-template-columns:minmax(0,1fr)}
+            #jogak_panel .jg-seg button{min-width:0;padding:4px 6px;line-height:1.35}
+            #jogak_panel .jg-check{padding-left:14px;margin-top:0}
+            #jogak_panel .jg-tag{margin-left:14px;margin-right:12px}
+        }
+        /* 더 좁으면 이름이 한 줄을 다 쓰고, 적용 버튼은 그 아래로 내려간다 */
+        @container jogak (max-width:290px){
+            #jogak_panel .jg-card-head{display:grid;grid-template-columns:26px 20px minmax(0,1fr) auto;gap:2px 4px;padding:6px 8px 9px 6px}
+            #jogak_panel .jg-card-head .jg-grip{grid-area:1 / 1;width:26px;height:38px;margin:0}
+            #jogak_panel .jg-card-head .jg-chev{grid-area:1 / 2}
+            #jogak_panel .jg-card-head .jg-title{grid-area:1 / 3 / 2 / 5}
+            #jogak_panel .jg-card-head .jg-put{grid-area:2 / 3;justify-self:start;width:auto;min-width:78px;min-height:32px;margin-left:6px;padding:0 13px}
+            #jogak_panel .jg-card-head .jg-del{grid-area:2 / 4;align-self:center}
+            #jogak_panel .picking .jg-card-head{display:flex;padding:8px}
+            #jogak_panel .jg-grid>.jg-seg{flex-direction:column}
+            #jogak_panel .jg-backup{flex-direction:column}
+            #jogak_panel .jg-backup .jg-btn{flex:none}
+            #jogak_panel .jg-linkbar{flex-wrap:wrap}
+            #jogak_panel .jg-more button{padding:0 9px}
+        }
+        @container jogak-list (max-width:330px){
+            #jogak_quick .jgq-item{padding-left:4px;padding-right:8px}
+            #jogak_quick .jgq-head{gap:4px}
+            #jogak_quick .jgq-open{gap:5px;padding:0 3px}
+            #jogak_quick .jgq-head .jg-put{width:74px;font-size:12px}
+        }
         @media (prefers-reduced-motion:reduce){:is(#jogak_panel,#jogak_quick) *{transition:none!important}}
         .jg-empty{text-align:center;opacity:.65;font-size:13px;padding:16px;border:1px dashed var(--SmartThemeBorderColor);border-radius:12px}
         .jg-preview{display:none;font-family:monospace;font-size:12px;border:1px solid var(--SmartThemeBorderColor);border-radius:10px;padding:8px;max-height:260px;overflow:auto;background:rgba(0,0,0,.25)}
@@ -1139,12 +1202,13 @@ function injectStyle() {
 
 /* ---------- UI ---------- */
 
-function anchorOptionsHtml(order, selected) {
+// 펼친 카드마다 토글 수백 개를 다 적으면 무거워서, 평소에는 고른 것만 두고 목록을 누를 때 채운다
+function anchorOptionsHtml(order, selected, all = false) {
     const opt = (value, label, name = '') =>
         `<option value="${esc(value)}" data-name="${esc(name)}" ${value === selected ? 'selected' : ''}>${esc(label)}</option>`;
     const parts = [opt(START, '⏫ 맨 처음')];
     if (selected === null) parts.unshift('<option value="" disabled selected>기준 항목을 찾을 수 없음</option>');
-    for (const e of order) {
+    for (const e of all ? order : order.filter((x) => x.identifier === selected)) {
         const nm = promptName(e.identifier);
         parts.push(opt(e.identifier, nm + (e.enabled === false ? ' (꺼짐)' : ''), nm));
     }
@@ -1347,7 +1411,7 @@ function itemHtml(it) {
         <div class="jg-card-head">
             ${gripHtml(it)}
             <div class="jg-chev" title="접기/펼치기"><i class="fa-solid fa-chevron-down"></i></div>
-            <div class="jg-title"><input type="text" class="text_pole jg-name" data-field="name" value="${esc(it.name)}" placeholder="이름" ${it.collapsed ? 'tabindex="-1"' : ''}></div>
+            <div class="jg-title"><input type="text" class="text_pole jg-name" data-field="name" value="${esc(it.name)}" title="${esc(it.name)}" placeholder="이름" ${it.collapsed ? 'tabindex="-1"' : ''}></div>
             ${putHtml(it)}
             <div class="jg-icon-btn jg-del" title="삭제"><i class="fa-solid fa-trash"></i></div>
         </div>
@@ -1377,7 +1441,7 @@ function renderList() {
                 + (readCopy() ? `<button type="button" class="jg-btn primary" data-rescue><i class="fa-solid fa-rotate-left"></i> 전에 있던 조각 ${readCopy().items.length}개 되살리기</button>` : ''),
     );
     drawFold();
-    drawChecks();
+    drawLast(); // 조각마다의 확인 줄은 itemHtml이 이미 그렸다
     drawPicks();
     refreshPreview();
 }
@@ -1642,7 +1706,7 @@ function buildUI() {
         applyMode();
         if (dirty) renderList();
     }).observe(document.getElementById('jogak_panel'));
-    document.addEventListener('visibilitychange', () => { if (document.hidden) saveNow(); });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) return; saveNow(); if (copyTimer) keepCopy(); });
     $('#jogak_refresh').on('click', renderList);
 
     $('#jogak_preview').on('click', () => {
@@ -1671,7 +1735,7 @@ function buildUI() {
     });
     applyMode();
     on(event_types.SETTINGS_UPDATED, applyMode);
-    on(event_types.SETTINGS_UPDATED, keepCopy);
+    on(event_types.SETTINGS_UPDATED, keepCopySoon);
     keepCopy();
     $('.jg-more').on('click', 'button', function () {
         const open = this.getAttribute('aria-expanded') !== 'true' && this.dataset.more;
@@ -1759,6 +1823,15 @@ function buildUI() {
         saveSoon();
         refreshPreview();
         drawMenu();
+    });
+
+    // 목록을 누르거나 키보드로 들어오면 열리기 전에 모든 항목을 채운다
+    $('#jogak_list').on('pointerdown mousedown touchstart focusin', '[data-field="anchor"]', function () {
+        if (this.dataset.full) return;
+        this.dataset.full = '1';
+        const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX));
+        const it = S().items.find((x) => x.id === this.closest('.jg-card').dataset.id);
+        if (it && order.length) this.innerHTML = anchorOptionsHtml(order, resolveAnchorId(order, getPlacement(it.id)), true);
     });
 
     $('#jogak_list').on('click', '[data-step]', function () {

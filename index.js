@@ -170,6 +170,7 @@ function mergeBackup(data) {
         if (/^[\w-]{1,40}$/.test(oldId) && !S().items.some((x) => x.id === oldId)) it.id = oldId;
         if (['system', 'user', 'assistant'].includes(raw.role)) it.role = raw.role;
         if (raw.auto) it.auto = true;
+        if (typeof raw.group === 'string' && raw.group.trim()) it.group = raw.group.trim().slice(0, 20);
         if (typeof raw.wish === 'string') it.wish = raw.wish;
         if (Array.isArray(raw.presets) && raw.presets.length) it.presets = raw.presets.map(String);
         for (const key of ['placement', 'autoPlacements', 'proposals']) if (isObject(raw[key])) it[key] = raw[key];
@@ -466,7 +467,8 @@ const HELP = [
     ['어떤 AI가 좋아요?', '자리 찾기는¦가벼운 모델이면 충분해요.\n겹침 검사는¦똑똑한 모델이 더 꼼꼼해요.\n둘을 따로 고를 수 있어요.'],
     ['프롬프트를 바꾸면', '적용된 조각은¦알아서 따라 들어가요.\n명당을 찾아 본 조각은¦새 프롬프트의 명당도 찾아가요.\n자리는¦프롬프트마다 따로 기억해요.'],
     ['한 프롬프트에서만 쓰기', '맨 위의 연결 저장을 누르면¦지금 프롬프트에서만 들어가요.\n다른 프롬프트에서 연결하기를 누르면¦두 곳 다 들어가요.\n연결 풀기를 누르면¦다시 어디서든 들어가요.'],
-    ['순서 바꾸기, 지우기', '왼쪽 점을 끌면¦순서가 바뀌어요.\n조각을 꾹 누르면¦여러 개를 골라 지울 수 있어요.'],
+    ['조각이 많을 때', '일곱 개부터¦검색칸이 나와요.\n분류하기를 누르고¦조각을 골라 분류를 정하면¦분류별로 볼 수 있어요.\n연필을 누르면¦분류 이름을 바꿔요.'],
+    ['순서 바꾸기, 지우기', '왼쪽 점을 끌면¦순서가 바뀌어요.\n조각을 꾹 누르면¦여러 개를 골라¦분류하거나 지울 수 있어요.'],
 ];
 
 // 쓴 모델 이름만 알약으로 보여 준다 (예전에 저장된 '프로필 · 모델'은 모델만 떼어 쓴다)
@@ -775,7 +777,7 @@ function nearbyHtml(it, title = '') {
     const head = `<p>${title || (live ? '지금 이 자리에 들어가요' : '적용하면 이 자리에 들어가요')}</p>`;
     const depth = ownDepth(getPlacement(it.id).anchor);
     if (depth !== null) {
-        const me = `<div class="me"><span>▶</span>${esc(it.name || '이름 없음')}</div>`;
+        const me = `<div class="me"><span>▶</span><b>${esc(it.name || '이름 없음')}</b></div>`;
         const rest = depth ? `<div><span>↓</span>마지막 메시지 ${depth}개</div>` : '';
         return `<div class="jg-nearby">${head}<div><span>↑</span>${depth ? '그 전 대화' : '지금까지의 대화'}</div>${me}${rest}</div>`;
     }
@@ -784,7 +786,7 @@ function nearbyHtml(it, title = '') {
         const me = from + i === at;
         const own = String(e.identifier).startsWith(PREFIX);
         const name = own ? S().items.find((x) => PREFIX + x.id === e.identifier)?.name : promptName(e.identifier);
-        return `<div class="${me ? 'me' : ''} ${e.enabled === false ? 'dim' : ''}"><span>${from + i + 1}</span>${esc(name || '이름 없음')}${e.enabled === false ? ' (꺼짐)' : ''}</div>`;
+        return `<div class="${me ? 'me' : ''} ${e.enabled === false ? 'dim' : ''}"><span>${from + i + 1}</span>${me ? `<b>${esc(name || '이름 없음')}</b>` : esc(name || '이름 없음')}${e.enabled === false ? ' (꺼짐)' : ''}</div>`;
     });
     return `<div class="jg-nearby">${head}${rows.join('')}</div>`;
 }
@@ -876,6 +878,7 @@ function drawChecks() {
         $(el).children('.jg-check').remove();
         if (it) $(el).children('.jg-card-head').after(checkHtml(it));
     });
+    applyView(); // 못 들어간 조각은 접힌 곳에 숨지 않게
 }
 
 function drawLast() {
@@ -985,7 +988,7 @@ function injectStyle() {
         #jogak_quick .jgq-list{-webkit-overflow-scrolling:touch}
         #jogak_panel .jg-card,#jogak_quick .jgq-item{contain:layout style}
         /* 화면 밖 조각은 보일 때까지 그리지 않는다 */
-        #jogak_panel .jg-card{content-visibility:auto;contain-intrinsic-size:auto 56px}
+        :is(#jogak_panel .jg-card,#jogak_quick .jgq-item){content-visibility:auto;contain-intrinsic-size:auto 44px}
         :is(#jogak_panel,#jogak_quick) :is(button,.jg-btn,label){touch-action:manipulation;-webkit-tap-highlight-color:transparent}
         :is(#jogak_panel,#jogak_quick) :is(button,.jg-btn):active{transform:scale(.97)}
         @media (prefers-reduced-transparency:reduce){body:not(.no-blur) #jogak_quick{background:var(--jg-sheet)}}
@@ -1132,21 +1135,74 @@ function injectStyle() {
         #jogak_review .jg-put:disabled{opacity:.6;cursor:default}
         #jogak_review_run{white-space:normal}
         /* 이름칸은 제목처럼: 누를 때만 입력칸으로 보인다 */
-        #jogak_panel .jg-card-head{padding:9px 10px;min-height:54px;box-sizing:border-box}
+        #jogak_panel .jg-card-head{padding:0 8px;min-height:42px;gap:6px;box-sizing:border-box}
+        #jogak_panel .jg-check{margin-top:0}
+        #jogak_panel #jogak_list{gap:4px}
+        /* 접힌 조각은 한 줄만. 못 들어갔거나 확인할 게 있을 때만 아래 줄이 나온다 */
+        #jogak_panel .jg-collapsed>:is(.jg-tag,.jg-check:not(.miss):not(.unknown)){display:none}
+        #jogak_panel .jg-card{border-radius:11px}
+        #jogak_panel .jg-card:not(.off){box-shadow:0 2px 6px rgba(112,88,44,.09),inset 0 1px 0 var(--jg-shine)}
+        #jogak_panel .jg-card-head .jg-name{padding:4px 4px;font-size:14px}
+        :is(#jogak_panel,#jogak_quick) .jg-grip{height:40px}
+        /* 버튼은 작게 보이되, 눌리는 자리는 줄 높이만큼 넓게 둔다 */
+        :is(#jogak_panel .jg-card-head,#jogak_quick .jgq-head) .jg-put{position:relative;width:76px;min-height:28px;height:28px;font-size:12px;box-shadow:none}
+        :is(#jogak_panel .jg-card-head,#jogak_quick .jgq-head) .jg-put::after{content:'';position:absolute;inset:-7px -6px}
+        /* 펼친 조각은 적용 여부와 상관없이 같은 바탕, 같은 테두리로 보인다 */
+        :is(#jogak_panel .jg-card:not(.jg-collapsed),#jogak_quick .jgq-item.open){border:1px solid var(--jg-line)!important;background:var(--jg-piece);box-shadow:var(--jg-drop),inset 0 1px 0 var(--jg-shine)}
+        #jogak_panel .jg-card:not(.jg-collapsed) .jg-card-head .jg-name{color:var(--jg-ink);font-weight:600}
+        #jogak_panel .jg-card .jg-name{border-color:transparent!important;background:transparent!important;box-shadow:none!important}
+        #jogak_panel .jg-card:not(.jg-collapsed) .jg-name:focus{background:var(--jg-field)!important}
+        :is(#jogak_panel,#jogak_quick) .text_pole:is(input,textarea,select):focus{border-color:var(--jg-tone)!important;outline:0!important;box-shadow:0 0 0 2px var(--jg-line)!important}
+        :is(#jogak_panel,#jogak_quick) .text_pole:is(input,textarea,select):not(.jg-name,:focus){border:1px solid var(--jg-line)!important;background-color:var(--jg-field)!important;box-shadow:none!important}
+        .jg-place-set>summary{display:flex;align-items:center;gap:8px;min-height:38px;padding:0 12px;border-radius:10px;background:var(--jg-well);font-size:13px;cursor:pointer;list-style:none}
+        .jg-place-set>summary::-webkit-details-marker{display:none}
+        .jg-place-set>summary .jg-label{flex:none}
+        .jg-place-set>summary b{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+        .jg-place-set>summary i{font-size:11px;color:var(--jg-sub);transition:transform .15s}
+        .jg-place-set[open]>summary i{transform:rotate(180deg)}
+        .jg-place-set>.jg-grid{margin-top:8px}
+        .jg-nearby b{font-weight:600}
+        .jg-tools2{display:flex;flex-direction:column;gap:7px;scroll-margin-top:12px}
+        .jg-tools2[hidden]{display:none}
+        #jogak_quick .jg-tools2{padding:0 12px 6px}
+        .jg-find-row{display:flex;gap:6px}
+        .jg-search{position:relative;flex:1;min-width:0;margin:0}
+        .jg-search i{position:absolute;left:12px;top:50%;transform:translateY(-50%);font-size:12px;color:var(--jg-sub);pointer-events:none}
+        :is(#jogak_panel,#jogak_quick) .jg-search input{width:100%;height:38px;margin:0;padding:0 10px 0 33px;box-sizing:border-box;border-radius:11px;font-size:14px}
+        .jg-groups{display:flex;gap:5px;overflow-x:auto;scrollbar-width:none;overscroll-behavior-x:contain}
+        .jg-groups::-webkit-scrollbar{display:none}
+        :is(#jogak_panel,#jogak_quick) :is(.jg-only,.jg-groups button){flex:none;display:inline-flex;align-items:center;gap:5px;min-height:32px;margin:0;padding:0 11px;border:1px solid transparent;border-radius:10px;background:var(--jg-well);color:var(--jg-ink);font:inherit;font-size:13px;white-space:nowrap;cursor:pointer}
+        :is(#jogak_panel,#jogak_quick) .jg-only{padding:0 13px;border-radius:11px}
+        :is(#jogak_panel,#jogak_quick) :is(.jg-only,.jg-groups button).on{background:var(--jg-sea);color:var(--jg-on-sea);font-weight:600}
+        :is(#jogak_panel,#jogak_quick) :is(.jg-only,.jg-groups button) small{display:inline;font-size:11px;color:inherit;opacity:.75;font-variant-numeric:tabular-nums}
+        .jg-groups span{max-width:140px;overflow:hidden;text-overflow:ellipsis}
+        :is(#jogak_panel,#jogak_quick) .jg-groups .jg-mini{padding:0 10px;font-size:11px}
+        :is(#jogak_panel,#jogak_quick) .jg-groups .jg-sort{border:1px dashed var(--jg-hole);background:transparent;color:var(--jg-sub)}
+        :is(#jogak_panel,#jogak_quick) .jg-pickbar select{flex:0 1 128px;width:auto;min-width:0;height:38px;margin:0;padding:0 8px;font-size:13px}
+        .jg-pickbar select:disabled{opacity:.45}
+        #jogak_quick .jgq-item{padding-top:0;padding-bottom:0}
+        #jogak_quick .jgq-item.open{padding-bottom:4px}
+        #jogak_quick .jgq-head{min-height:44px}
+        #jogak_quick .jgq-open{min-height:44px;font-size:14px}
+        #jogak_quick .jgq-list{gap:4px}
+        #jogak_quick .jgq-body .jg-field{gap:5px}
+        #jogak_rest{align-items:center;justify-content:center;gap:7px;width:100%;min-height:42px;margin:0;padding:0 14px;border:0;border-radius:14px;background:var(--jg-well);color:var(--jg-ink);font:inherit;font-size:13px;font-weight:500;cursor:pointer}
+        #jogak_rest:not([style*="none"]){display:flex!important}
+        #jogak_rest i{font-size:11px;color:var(--jg-sub)}
         #jogak_panel .jg-name{border-color:transparent;background-color:transparent;padding:7px 6px;font-size:1.02em;text-overflow:ellipsis}
         #jogak_panel .jg-name:focus{border-color:var(--jg-line);background-color:var(--jg-field)}
-        #jogak_panel .jg-check{padding:0 14px 11px 40px;margin-top:-6px}
-        #jogak_panel .jg-card-body{padding:0 12px 12px;gap:10px}
-        #jogak_panel .jg-grid{gap:10px}
+        #jogak_panel .jg-check{padding:0 14px 11px 40px}
+        #jogak_panel .jg-card-body{padding:2px 10px 10px;gap:8px}
+        #jogak_panel .jg-grid{gap:8px}
         #jogak_panel .jg-field{gap:5px}
-        #jogak_panel .jg-field .text_pole{min-height:42px;padding:8px 11px}
+        #jogak_panel .jg-field .text_pole{min-height:38px;padding:5px 10px;font-size:14px}
         #jogak_panel .jg-card-body textarea{padding:11px 12px;line-height:1.6}
         #jogak_panel .jg-always,#jogak_panel .jg-spot{padding:12px 13px}
         #jogak_panel .jg-mode .jg-seg{flex:1}
         #jogak_panel .jg-mode .jg-seg button{min-height:34px}
         #jogak_quick .jgq-all{border-bottom:0;padding:16px 18px 8px}
         #jogak_quick .jgq-all.jgq-alarm{padding-top:2px;padding-bottom:12px}
-        #jogak_quick .jgq-list{display:flex;flex-direction:column;gap:7px;padding:4px 12px 12px}
+        #jogak_quick .jgq-list{display:flex;flex-direction:column;gap:4px;padding:4px 12px 12px}
         #jogak_quick .jgq-list>*{flex:none}
         #jogak_quick .jgq-foot{border-top:1px solid var(--jg-line)}
         #jogak_quick .jgq-foot .jg-btn{flex:1}
@@ -1162,23 +1218,20 @@ function injectStyle() {
             #jogak_panel .jg-now .jg-pill{flex:0 1 auto;min-width:0}
             #jogak_panel .jg-tools{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
             #jogak_panel .jg-tools button{width:100%;height:38px}
-            #jogak_panel .jg-card-head{gap:5px;padding:8px}
-            #jogak_panel .jg-card-head .jg-put{width:74px;font-size:12px}
+            #jogak_panel .jg-card-head{gap:4px;padding:0 6px}
+            #jogak_panel .jg-card-head .jg-put{width:68px}
             #jogak_panel .jg-card-body{padding:0 9px 10px}
-            #jogak_panel .jg-grid{grid-template-columns:minmax(0,1fr)}
+            #jogak_panel .jg-grid:not(.jg-basic){grid-template-columns:minmax(0,1fr)}
             #jogak_panel .jg-seg button{min-width:0;padding:4px 6px;line-height:1.35}
             #jogak_panel .jg-check{padding-left:14px;margin-top:0}
             #jogak_panel .jg-tag{margin-left:14px;margin-right:12px}
         }
-        /* 더 좁으면 이름이 한 줄을 다 쓰고, 적용 버튼은 그 아래로 내려간다 */
+        /* 더 좁으면 손잡이와 버튼을 줄여 이름 자리를 남긴다 */
         @container jogak (max-width:290px){
-            #jogak_panel .jg-card-head{display:grid;grid-template-columns:26px 20px minmax(0,1fr) auto;gap:2px 4px;padding:6px 8px 9px 6px}
-            #jogak_panel .jg-card-head .jg-grip{grid-area:1 / 1;width:26px;height:38px;margin:0}
-            #jogak_panel .jg-card-head .jg-chev{grid-area:1 / 2}
-            #jogak_panel .jg-card-head .jg-title{grid-area:1 / 3 / 2 / 5}
-            #jogak_panel .jg-card-head .jg-put{grid-area:2 / 3;justify-self:start;width:auto;min-width:78px;min-height:32px;margin-left:6px;padding:0 13px}
-            #jogak_panel .jg-card-head .jg-del{grid-area:2 / 4;align-self:center}
-            #jogak_panel .picking .jg-card-head{display:flex;padding:8px}
+            #jogak_panel .jg-card-head{gap:2px;padding:0 5px}
+            #jogak_panel .jg-card-head .jg-grip{width:24px}
+            #jogak_panel .jg-card-head .jg-chev{width:16px}
+            #jogak_panel .jg-card-head .jg-put{width:62px;font-size:11px}
             #jogak_panel .jg-grid>.jg-seg{flex-direction:column}
             #jogak_panel .jg-backup{flex-direction:column}
             #jogak_panel .jg-backup .jg-btn{flex:none}
@@ -1290,6 +1343,7 @@ function redrawCard(it) {
     }
     const $card = $('#jogak_list .jg-card').filter((_, el) => el.dataset.id === it.id);
     if ($card.length) $card.replaceWith($(itemHtml(it).trim()));
+    drawPanelTools();
 }
 
 // 접어도 보이는 알약 버튼
@@ -1345,6 +1399,10 @@ function linkHtml(it) {
 }
 
 // 펼친 카드만 안쪽을 그린다 (프롬프트 토글이 많으면 목록이 무겁다)
+// 자리 설정은 접어 두고, AI가 찾은 자리를 확인해야 할 때는 펼친다
+const placeFold = new Map();
+const placeOpen = (it) => placeFold.get(it.id) ?? (!!it.auto && (finding.has(it.id) || failed.has(it.id) || !!proposalOf(it) || !foundPlacement(it)));
+
 function bodyHtml(it) {
     const pl = getPlacement(it.id);
     const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX));
@@ -1358,6 +1416,15 @@ function bodyHtml(it) {
         `<option value="${index}">${esc(name)}</option>`).join('');
     return `<div class="jg-card-body">
             <textarea class="text_pole" data-field="text" rows="5" placeholder="조각프롬 내용">${esc(it.text)}</textarea>
+            <div class="jg-grid jg-basic">
+                ${groupField(it)}
+                <label class="jg-field">
+                    <span class="jg-label">역할</span>
+                    <select class="text_pole" data-field="role">${roleOpt('system')}${roleOpt('user')}${roleOpt('assistant')}</select>
+                </label>
+            </div>
+            <details class="jg-place-set" ${placeOpen(it) ? 'open' : ''}>
+            <summary><span class="jg-label">들어가는 자리</span><b>${esc(placeText(it) || '정하기')}</b><i class="fa-solid fa-chevron-down"></i></summary>
             <div class="jg-grid">
                 <div class="jg-seg">
                     <button type="button" data-link="" class="${it.presets ? '' : 'on'}">어떤 프롬프트든</button>
@@ -1370,12 +1437,8 @@ function bodyHtml(it) {
                     <button type="button" data-auto="" class="${auto ? '' : 'on'}">직접 정하기</button>
                 </div>
                 ${auto ? autoHtml(it, order) : ''}
-                <div class="jg-field ${auto ? 'full' : ''}">
-                    <span class="jg-label">역할</span>
-                    <select class="text_pole" data-field="role">${roleOpt('system')}${roleOpt('user')}${roleOpt('assistant')}</select>
-                </div>
                 ${auto ? '' : `
-                <div class="jg-field">
+                <div class="jg-field full">
                     <span class="jg-label">기준 항목의</span>
                     <select class="text_pole" data-field="where" ${whereDisabled ? 'disabled' : ''}>
                         <option value="before" ${pl.where === 'before' ? 'selected' : ''}>위 (앞)</option>
@@ -1402,6 +1465,7 @@ function bodyHtml(it) {
                 </div>
                 `}
             </div>
+            </details>
         </div>`;
 }
 
@@ -1427,6 +1491,143 @@ let drawPicks = () => {};
 let opening = false; // 창이 열리기 직전에는 안 보여도 그린다
 const panelOpen = () => opening || !!document.getElementById('jogak_panel')?.offsetParent;
 
+// 조각이 많으면 몇 개만 보여 주고 나머지는 접어 둔다. 찾던 것은 새로고침하면 처음으로 돌아간다
+const MANY = 6; // 이보다 많으면 검색칸이 나온다
+const SHOW = 8;
+const newView = () => ({ q: '', on: false, group: null, more: false, keep: null }); // group: null은 전체, ''는 분류 없음
+const view = newView();
+const cardOn = (it) => it.enabled && linkedHere(it);
+const groupNames = () => [...new Set(S().items.map((it) => it.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ko'));
+const searchable = (text) => String(text ?? '').normalize('NFC').toLowerCase().replace(/\s+/g, '');
+
+function matched(v) {
+    const q = searchable(v.q);
+    return S().items.filter((it) => it.id === v.keep || ((!v.on || cardOn(it))
+        && (v.group === null || (it.group || '') === v.group)
+        && (!q || [it.name, it.group, it.text].some((x) => searchable(x).includes(q)))));
+}
+
+const toolsHtml = () => `<div class="jg-tools2" hidden>
+    <div class="jg-find-row"><label class="jg-search"><i class="fa-solid fa-magnifying-glass"></i><input type="search" class="text_pole" placeholder="이름, 내용 검색" aria-label="조각 검색" enterkeyhint="search" autocomplete="off"></label><button type="button" class="jg-only" data-only>적용됨 <small></small></button></div>
+    <div class="jg-groups"></div>
+</div>`;
+
+function drawTools(root, v) {
+    const items = S().items;
+    const names = groupNames();
+    const count = new Map();
+    let live = 0;
+    for (const it of items) {
+        count.set(it.group || '', (count.get(it.group || '') ?? 0) + 1);
+        if (cardOn(it)) live++;
+    }
+    if (v.group && !names.includes(v.group)) v.group = null;
+    if (v.group === '' && !(names.length && count.has(''))) v.group = null;
+    const box = root.querySelector('.jg-tools2');
+    box.hidden = items.length <= MANY && !names.length;
+    if (box.hidden) Object.assign(v, newView(), { keep: v.keep });
+    const input = box.querySelector('input');
+    if (input.value !== v.q) input.value = v.q;
+    const only = box.querySelector('[data-only]');
+    only.classList.toggle('on', v.on);
+    only.setAttribute('aria-pressed', String(v.on));
+    setText(only.querySelector('small'), String(live));
+    const chip = (group, label) => {
+        const now = v.group === group;
+        const n = group === null ? items.length : count.get(group);
+        return `<button type="button" class="${now ? 'on' : ''}" aria-pressed="${now}" ${group === null ? 'data-all-groups' : `data-group="${esc(group)}"`}><span>${esc(label)}</span> <small>${n}</small></button>`
+            + (now && group ? '<button type="button" class="jg-mini" data-rename title="분류 이름 바꾸기" aria-label="분류 이름 바꾸기"><i class="fa-solid fa-pen"></i></button>' : '');
+    };
+    const chips = (names.length ? chip(null, '전체') + names.map((name) => chip(name, name)).join('')
+        + (count.has('') ? chip('', '분류 없음') : '') : '')
+        + '<button type="button" class="jg-sort" data-sort><i class="fa-solid fa-folder-plus"></i> 분류하기</button>';
+    const row = box.querySelector('.jg-groups');
+    if (row.dataset.now === chips) return;
+    row.dataset.now = chips;
+    row.innerHTML = chips;
+}
+
+// apply는 목록을 다시 거르고, begin은 여러 개 고르기를 시작한다
+function bindTools(root, v, apply, begin) {
+    const box = root.querySelector('.jg-tools2');
+    let timer;
+    box.addEventListener('input', (e) => {
+        Object.assign(v, { q: e.target.value, more: false, keep: null });
+        clearTimeout(timer); // 글자마다 거르지 않고 잠깐 멈출 때 거른다
+        timer = setTimeout(apply, 120);
+    });
+    box.addEventListener('click', (e) => {
+        const button = e.target.closest('button');
+        if (!button) return;
+        const data = button.dataset;
+        if ('sort' in data) {
+            begin();
+            return;
+        }
+        if ('rename' in data) {
+            const name = prompt('분류 이름을 바꿔요. 비워 두면 이 분류를 없애요. (조각은 그대로 있어요)', v.group);
+            if (name === null) return;
+            const to = name.trim().slice(0, 20);
+            for (const it of S().items) if (it.group === v.group) setGroup(it, to);
+            v.group = to || null;
+            saveSoon();
+            renderList();
+        } else if ('only' in data) v.on = !v.on;
+        else v.group = 'allGroups' in data ? null : data.group;
+        Object.assign(v, { more: false, keep: null });
+        apply();
+    });
+}
+
+function setGroup(it, name) {
+    if (name) it.group = name;
+    else delete it.group;
+}
+
+const NEW_GROUP = '__new__';
+const groupOptions = (now, first = '분류 없음') => `<option value="">${first}</option>${groupNames().map((name) => `<option value="=${esc(name)}" ${name === now ? 'selected' : ''}>${esc(name)}</option>`).join('')}<option value="${NEW_GROUP}">+ 새 분류 만들기</option>`;
+const groupField = (it) => `<label class="jg-field"><span class="jg-label">분류</span><select class="text_pole jg-group-pick">${groupOptions(it.group)}</select></label>`;
+
+// 고른 분류 이름. 새 분류 만들기를 취소하면 null
+function pickedGroup(value) {
+    if (value !== NEW_GROUP) return value.slice(1);
+    return prompt('새 분류 이름을 적어 주세요.')?.trim().slice(0, 20) || null;
+}
+
+const drawPanelTools = () => drawTools(document.getElementById('jogak_panel'), view);
+
+// 보일 조각만 화면에 만든다. 이미 있는 줄은 그대로 써서, 글을 쓰던 칸도 끊기지 않는다
+function syncRows(list, rowSelector, items, html) {
+    const old = new Map([...list.querySelectorAll(rowSelector)].map((el) => [el.dataset.id, el]));
+    let at = list.firstElementChild;
+    for (const it of items) {
+        const had = old.get(it.id);
+        old.delete(it.id);
+        if (had && had === at) {
+            at = at.nextElementSibling;
+            continue;
+        }
+        const el = had ?? $(html(it).trim())[0];
+        list.insertBefore(el, at);
+    }
+    for (const el of old.values()) el.remove();
+}
+
+const noneText = (v) => (v.q.trim() ? `“${v.q.trim()}”에 맞는 조각이 없어요.` : '여기에 맞는 조각이 없어요.');
+
+function applyView() {
+    drawPanelTools();
+    const rows = matched(view);
+    const all = view.more || !!view.q.trim() || rows.length <= SHOW + 1;
+    const shown = rows.filter((it, i) => all || i < SHOW || it.id === view.keep || checks.get(it.id)?.state === 'miss');
+    syncRows(document.getElementById('jogak_list'), '.jg-card', shown, itemHtml);
+    drawPicks();
+    const left = rows.length - shown.length;
+    $('#jogak_rest').toggle(left > 0 || (view.more && rows.length > SHOW + 1)).attr('aria-expanded', String(view.more))
+        .html(left > 0 ? `<i class="fa-solid fa-chevron-down"></i> ${left}개 더 보기` : '<i class="fa-solid fa-chevron-up"></i> 줄여 보기');
+    $('#jogak_none').toggle(S().items.length > 0 && !rows.length).text(noneText(view));
+}
+
 function renderList() {
     drawMenu();
     dirty = !panelOpen();
@@ -1436,13 +1637,13 @@ function renderList() {
     const items = S().items;
     $('#jogak_list').html(
         items.length
-            ? items.map(itemHtml).join('')
+            ? ''
             : '<div class="jg-empty">아직 조각프롬이 없어요.<br>아래 “조각 프롬 추가”를 눌러 보세요.</div>'
                 + (readCopy() ? `<button type="button" class="jg-btn primary" data-rescue><i class="fa-solid fa-rotate-left"></i> 전에 있던 조각 ${readCopy().items.length}개 되살리기</button>` : ''),
     );
+    applyView();
     drawFold();
     drawLast(); // 조각마다의 확인 줄은 itemHtml이 이미 그렸다
-    drawPicks();
     refreshPreview();
 }
 
@@ -1456,13 +1657,14 @@ function makePickable(list, rowSelector, headSelector, redraw) {
     const bar = document.createElement('div');
     bar.className = 'jg-pickbar';
     bar.hidden = true;
-    bar.innerHTML = '<b></b><button type="button" class="jg-btn" data-pick="cancel">취소</button><button type="button" class="jg-btn" data-pick="delete"><i class="fa-solid fa-trash"></i> 삭제</button>';
+    bar.innerHTML = '<b></b><select class="text_pole" aria-label="고른 조각 분류하기"></select><button type="button" class="jg-btn" data-pick="delete" title="삭제" aria-label="삭제"><i class="fa-solid fa-trash"></i></button><button type="button" class="jg-btn" data-pick="cancel">취소</button>';
     list.before(bar);
     const draw = () => {
         list.classList.toggle('picking', !!picked);
         bar.hidden = !picked;
-        bar.querySelector('b').textContent = picked?.size ? `${picked.size}개 골랐어요` : '지울 조각을 눌러서 고르세요';
+        bar.querySelector('b').textContent = picked?.size ? `${picked.size}개 고름` : '조각을 누르세요';
         bar.querySelector('[data-pick="delete"]').disabled = !picked?.size;
+        bar.querySelector('select').disabled = !picked?.size;
         for (const row of rows()) {
             const on = !!picked?.has(row.dataset.id);
             row.classList.toggle('picked', on);
@@ -1470,6 +1672,12 @@ function makePickable(list, rowSelector, headSelector, redraw) {
             else row.removeAttribute('aria-selected');
         }
     };
+    const begin = (id) => {
+        picked = new Set(id ? [id] : []);
+        bar.querySelector('select').innerHTML = `<option value="" hidden>분류 정하기</option>${groupOptions(null).replace('value=""', 'value="="')}`;
+        draw();
+    };
+    draw.begin = begin;
     const stop = () => {
         picked = null;
         draw();
@@ -1487,9 +1695,8 @@ function makePickable(list, rowSelector, headSelector, redraw) {
         start = [e.clientX, e.clientY];
         timer = setTimeout(() => {
             swallow = true;
-            picked = new Set([row.dataset.id]);
+            begin(row.dataset.id);
             navigator.vibrate?.(15);
-            draw();
         }, 480);
     });
     list.addEventListener('pointermove', (e) => {
@@ -1508,6 +1715,17 @@ function makePickable(list, rowSelector, headSelector, redraw) {
         const row = e.target.closest(rowSelector);
         if (row) toggle(row.dataset.id);
     }, true);
+    bar.addEventListener('change', (e) => {
+        const name = pickedGroup(e.target.value);
+        if (name === null || !picked?.size) {
+            e.target.value = '';
+            return;
+        }
+        for (const it of S().items) if (picked.has(it.id)) setGroup(it, name);
+        saveSoon();
+        stop();
+        redraw();
+    });
     bar.addEventListener('click', (e) => {
         const act = e.target.closest('[data-pick]')?.dataset.pick;
         if (act === 'cancel') stop();
@@ -1535,7 +1753,12 @@ function makeSortable(list, rowSelector, afterDrop) {
     const commit = () => {
         const ids = [...list.querySelectorAll(rowSelector)].map((el) => el.dataset.id);
         const before = S().items.map((it) => it.id).join();
-        S().items.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+        // 화면에 나온 조각끼리만 자리를 바꾸고, 안 보이는 조각은 제자리에 둔다
+        const byId = new Map(S().items.map((it) => [it.id, it]));
+        const moved = ids.map((id) => byId.get(id)).filter(Boolean);
+        const seen = new Set(ids);
+        let n = 0;
+        S().items = S().items.map((it) => (seen.has(it.id) ? moved[n++] : it));
         if (S().items.map((it) => it.id).join() === before) return;
         saveSoon();
         afterDrop();
@@ -1557,7 +1780,7 @@ function makeSortable(list, rowSelector, afterDrop) {
             });
             if (next) {
                 if (row.nextElementSibling !== next) list.insertBefore(row, next);
-            } else if (rows.length && list.querySelectorAll(rowSelector)[rows.length] !== row) rows.at(-1).after(row);
+            } else if (rows.length && rows.at(-1).nextElementSibling !== row) rows.at(-1).after(row);
         };
         // 위아래 끝에 가까우면 목록을 천천히 넘긴다
         const tick = () => {
@@ -1586,8 +1809,9 @@ function makeSortable(list, rowSelector, afterDrop) {
         if (!row || !['ArrowUp', 'ArrowDown'].includes(e.key)) return;
         e.preventDefault();
         const id = row.dataset.id;
-        if (e.key === 'ArrowUp') row.previousElementSibling?.before(row);
-        else row.nextElementSibling?.after(row);
+        const rows = [...list.querySelectorAll(rowSelector)];
+        if (e.key === 'ArrowUp') rows[rows.indexOf(row) - 1]?.before(row);
+        else rows[rows.indexOf(row) + 1]?.after(row);
         commit();
         [...list.querySelectorAll(rowSelector)].find((el) => el.dataset.id === id)?.querySelector('.jg-grip')?.focus();
     });
@@ -1660,7 +1884,10 @@ function buildUI() {
                     <div id="jogak_review" style="display:none"></div>
                     <div class="jg-note" id="jogak_all_off">${wrap('지금은 전체가 꺼져 있어서¦아무것도 안 들어가요.\n채팅창 마법봉 메뉴의¦“조각 프롬 퍼즐”에서 켤 수 있어요.')}</div>
                     <div class="jg-last" id="jogak_last"></div>
+                    ${toolsHtml()}
                     <div id="jogak_list"></div>
+                    <div class="jg-empty" id="jogak_none" style="display:none"></div>
+                    <button type="button" id="jogak_rest" aria-controls="jogak_list" style="display:none"></button>
                     <div class="jg-btn primary" id="jogak_add"><i class="fa-solid fa-plus"></i> 조각 프롬 추가</div>
                     <div class="jg-more">
                         <button type="button" data-more="help" aria-expanded="false"><i class="fa-solid fa-circle-question"></i> 사용법</button>
@@ -1722,10 +1949,18 @@ function buildUI() {
     });
 
     $('#jogak_add').on('click', () => {
-        S().items.push(newItem());
+        const it = newItem();
+        S().items.push(it);
+        Object.assign(view, newView(), { keep: it.id });
         saveSettingsDebounced();
         renderList();
         document.querySelector('#jogak_list .jg-card:last-child')?.scrollIntoView({ block: 'nearest' });
+    });
+
+    $('#jogak_rest').on('click', () => {
+        Object.assign(view, { more: !view.more, keep: null });
+        applyView();
+        if (!view.more) document.querySelector('#jogak_panel .jg-tools2').scrollIntoView({ block: 'nearest' });
     });
 
     $('.jg-mode').on('click', 'button', function () {
@@ -1820,6 +2055,8 @@ function buildUI() {
             trial = null;
         drawLinkBar();
         }
+        setText($card.find('.jg-place-set>summary b')[0], placeText(it) || '정하기');
+        if (f === 'name') setText($card.find('.jg-nearby .me b')[0], it.name || '이름 없음');
         saveSoon();
         refreshPreview();
         drawMenu();
@@ -1870,6 +2107,9 @@ function buildUI() {
         if (it && this.value) linkPreset(it, this.value);
     });
 
+    $('#jogak_list').on('click', '.jg-place-set>summary', function () {
+        placeFold.set(this.closest('.jg-card').dataset.id, !this.parentElement.open);
+    });
     $('#jogak_list').on('click', '[data-auto]', function () {
         const it = S().items.find((x) => x.id === $(this).closest('.jg-card').attr('data-id'));
         if (!it) return;
@@ -1881,6 +2121,18 @@ function buildUI() {
 
     makeSortable(document.getElementById('jogak_list'), '.jg-card', renderList);
     drawPicks = makePickable(document.getElementById('jogak_list'), '.jg-card', '.jg-card-head, .jg-check', renderList);
+    bindTools(document.getElementById('jogak_panel'), view, applyView, () => drawPicks.begin());
+    $('#jogak_list').on('change', '.jg-group-pick', function () {
+        const it = itemOf(this);
+        const name = pickedGroup(this.value);
+        if (it && name !== null) {
+            setGroup(it, name);
+            view.keep = it.id; // 다른 분류로 옮겨도 고치던 조각은 그대로 보인다
+            saveSoon();
+        }
+        if (it) redrawCard(it);
+        applyView();
+    });
     $('#jogak_review_open').on('click', () => {
         $('#jogak_review').toggle();
         drawReview();
@@ -2021,6 +2273,7 @@ function setEnabled(it, enabled) {
         $card.children('.jg-card-head').after(checkHtml(it) + linkTag(it));
         $card.find('.jg-nearby').replaceWith(nearbyHtml(it));
         drawLinkBar();
+        drawPanelTools();
     } else dirty = true;
     refreshPreview();
     drawMenu();
@@ -2048,6 +2301,7 @@ function openQuick() {
         return it.enabled ? wrap(esc(placeText(it)).replace('” 바로','”¦바로')) : '';
     };
     const opened = new Set();
+    const qview = newView();
     const rowHtml = (it) => `
         <div class="jgq-item ${opened.has(it.id) ? 'open' : ''} ${it.enabled && linkedHere(it) ? '' : 'off'}" data-id="${esc(it.id)}">
             <div class="jgq-head">
@@ -2055,22 +2309,37 @@ function openQuick() {
                 <button type="button" class="jgq-open" aria-expanded="${opened.has(it.id)}"><i class="fa-solid fa-chevron-right"></i><span><b>${esc(it.name || '이름 없음')}</b><small>${sub(it)}</small></span></button>
                 ${putHtml(it)}
             </div>
-            <div class="jgq-body">
+            ${opened.has(it.id) ? `<div class="jgq-body">
                 <input type="text" class="text_pole" data-q="name" value="${esc(it.name)}" placeholder="이름">
                 <textarea class="text_pole" data-q="text" placeholder="조각프롬 내용">${esc(it.text)}</textarea>
-                ${opened.has(it.id) ? (it.auto && proposalHtml(it)) || nearbyHtml(it) : ''}
+                ${groupField(it)}
+                ${(it.auto && proposalHtml(it)) || nearbyHtml(it)}
                 <button type="button" class="jg-btn" data-q-del><i class="fa-solid fa-trash"></i> 삭제</button>
-            </div>
+            </div>` : ''}
         </div>`;
-    const listHtml = () => S().items.map(rowHtml).join('')
-        || '<div class="jg-empty" style="margin:10px 16px">아직 조각프롬이 없어요.<br>아래 “추가” 버튼을 눌러보세요.</div>';
+    const listHtml = () => S().items.length ? '' : '<div class="jg-empty" style="margin:10px 16px">아직 조각프롬이 없어요.<br>아래 “추가” 버튼을 눌러보세요.</div>';
     const dialog = $(`
         <dialog id="jogak_quick" aria-label="조각 프롬 켜고 끄기">
             <label class="jgq-row jgq-all"><span>조각 프롬 전체<small>${wrap('끄면 아래 설정은 그대로 두고¦모두 쉬어요')}</small></span>${sw('data-all', !S().off)}</label>
             <label class="jgq-row jgq-all jgq-alarm"><span>빠지면 알림<small>${wrap('안 들어간 조각이 있을 때¦화면에 알려 줘요')}</small></span>${sw('data-alarm', !S().muteMissed)}</label>
+            ${toolsHtml()}
             <div class="jgq-list ${S().off ? 'off' : ''}">${listHtml()}</div>
             <div class="jgq-foot"><button type="button" class="jg-btn primary" data-add><i class="fa-solid fa-plus"></i> 추가</button><button type="button" class="jg-btn" data-close>닫기</button></div>
         </dialog>`.trim())[0];
+
+    const filter = () => {
+        const list = dialog.querySelector('.jgq-list');
+        drawTools(dialog, qview);
+        const rows = matched(qview);
+        list.querySelector('.jgq-none')?.remove();
+        syncRows(list, '.jgq-item', rows, rowHtml);
+        if (S().items.length && !rows.length) $(list).append($('<div class="jg-empty jgq-none">').text(noneText(qview)));
+        drawPicked();
+    };
+    const redraw = () => {
+        dialog.querySelector('.jgq-list').innerHTML = listHtml();
+        filter();
+    };
 
     // 창을 만져도 뒤의 실리 패널이 닫히지 않게 한다
     for (const type of ['mousedown', 'touchstart', 'pointerdown', 'click', 'keydown']) {
@@ -2088,7 +2357,8 @@ function openQuick() {
             S().items.push(it);
             opened.add(it.id);
             saveSettingsDebounced();
-            list.innerHTML = listHtml();
+            Object.assign(qview, newView(), { keep: it.id });
+            redraw();
             list.lastElementChild.scrollIntoView({ block: 'nearest' });
             list.lastElementChild.querySelector('input').select();
             drawMenu();
@@ -2100,11 +2370,12 @@ function openQuick() {
         if (e.target.closest('.jg-put')) {
             pressPut(it);
             row.outerHTML = rowHtml(it);
+            drawTools(dialog, qview);
         } else if (e.target.closest('.jg-apply')) {
             applyProposal(it);
             row.outerHTML = rowHtml(it);
         } else if (e.target.closest('[data-q-del]')) {
-            if (removeItem(it.id)) list.innerHTML = listHtml();
+            if (removeItem(it.id)) redraw();
         } else if (e.target.closest('.jgq-open')) {
             opened[opened.has(it.id) ? 'delete' : 'add'](it.id);
             row.outerHTML = rowHtml(it);
@@ -2124,13 +2395,15 @@ function openQuick() {
     });
     makeSortable(dialog.querySelector('.jgq-list'), '.jgq-item', () => {
         edited = true;
-        dialog.querySelector('.jgq-list').innerHTML = listHtml();
+        redraw();
     });
-    makePickable(dialog.querySelector('.jgq-list'), '.jgq-item', '.jgq-head', () => {
+    const drawPicked = makePickable(dialog.querySelector('.jgq-list'), '.jgq-item', '.jgq-head', () => {
         edited = true;
-        dialog.querySelector('.jgq-list').innerHTML = listHtml();
+        redraw();
     });
     let edited = false;
+    bindTools(dialog, qview, filter, () => drawPicked.begin());
+    filter();
     dialog.addEventListener('input', () => { edited = true; });
     dialog.addEventListener('close', () => {
         dialog.remove();
@@ -2138,6 +2411,18 @@ function openQuick() {
         if (edited) renderList();
     });
     dialog.addEventListener('change', (e) => {
+        if (e.target.matches('.jg-group-pick')) {
+            const it = S().items.find((x) => x.id === e.target.closest('.jgq-item').dataset.id);
+            const name = pickedGroup(e.target.value);
+            if (it && name !== null) {
+                setGroup(it, name);
+                qview.keep = it.id;
+                edited = true;
+                saveSoon();
+            }
+            redraw();
+            return;
+        }
         if (e.target.matches('[data-alarm]')) {
             S().muteMissed = !e.target.checked;
             if (S().muteMissed && missToast) toastr.clear(missToast);

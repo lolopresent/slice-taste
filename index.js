@@ -1167,7 +1167,7 @@ function itemHtml(it) {
     <div class="jg-card ${it.collapsed ? 'jg-collapsed' : ''} ${it.enabled && linkedHere(it) ? '' : 'off'}" data-id="${it.id}">
         <div class="jg-card-head">
             ${gripHtml(it)}
-            <div class="jg-chev" title="접기/펼치기"><i class="fa-solid fa-chevron-down"></i></div>
+            <div class="jg-chev" role="button" title="접기/펼치기" aria-label="접기/펼치기"><i class="fa-solid fa-chevron-down"></i></div>
             <div class="jg-title"><input type="text" class="text_pole jg-name" data-field="name" value="${esc(it.name)}" title="${esc(it.name)}" placeholder="이름" ${it.collapsed ? 'tabindex="-1"' : ''}></div>
             ${putHtml(it)}
             <div class="jg-icon-btn jg-del" title="삭제"><i class="fa-solid fa-trash"></i></div>
@@ -1383,7 +1383,7 @@ function makePickable(list, rowSelector, headSelector, redraw) {
         swallow = false;
         clearTimeout(timer);
         const row = e.target.closest(rowSelector);
-        if (picked || !row || e.button > 0 || !e.target.closest(headSelector) || e.target.closest('.jg-grip, .jg-put, .jg-del')
+        if (picked || !row || e.button > 0 || !e.target.closest(headSelector) || e.target.closest('.jg-grip, .jg-chev, .jg-put, .jg-del')
             || (e.target.matches('input') && !row.classList.contains('jg-collapsed'))) return;
         start = [e.clientX, e.clientY];
         timer = setTimeout(() => {
@@ -1624,8 +1624,19 @@ function buildUI() {
         if (!entries.some((x) => x.isIntersecting)) return;
         applyMode();
         if (dirty) renderList();
+        pullRemote();
     }).observe(document.getElementById('jogak_panel'));
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) return; saveNow(); if (copyTimer) keepCopy(); });
+    let hiddenAt = 0;
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) {
+            // 잠깐 다른 앱을 본 게 아니라면, 그사이 다른 기기에서 바꿨을 수 있다
+            if (hiddenAt && Date.now() - hiddenAt > 5000) pullRemote(true);
+            return;
+        }
+        hiddenAt = Date.now();
+        saveNow();
+        if (copyTimer) keepCopy();
+    });
     $('#jogak_refresh').on('click', renderList);
 
     $('#jogak_preview').on('click', () => {
@@ -1663,6 +1674,7 @@ function buildUI() {
     applyMode();
     on(event_types.SETTINGS_UPDATED, applyMode);
     on(event_types.SETTINGS_UPDATED, keepCopySoon);
+    on(event_types.SETTINGS_UPDATED, markSynced); // 저장이 끝났으면 서버와 같다
     keepCopy();
     $('.jg-more').on('click', 'button', function () {
         const open = this.getAttribute('aria-expanded') !== 'true' && this.dataset.more;
@@ -2148,6 +2160,66 @@ function buildMenu() {
     drawMenu();
 }
 
+/* ---------- 다른 기기와 맞추기 ---------- */
+
+// 조각은 실리 서버의 settings.json에 저장되지만, 열어 둔 화면은 처음 불러온 것만 들고 있다.
+// 그래서 폰을 켜 둔 채 PC에서 조각을 넣으면 폰에는 안 보이고, 폰이 설정을 저장하는 순간 PC에서 넣은 조각이 덮여 사라진다.
+// 화면으로 돌아오거나 패널을 열 때 서버 것을 읽어서, 이 기기에서 바꾼 게 없으면 서버 것으로 바꾸고, 둘 다 바뀌었으면 합친다.
+const snapshot = (o) => JSON.stringify([o?.items ?? null, o?.placements ?? null]);
+let syncedSnap = ''; // 서버와 같다고 아는 마지막 상태
+let pulling = false;
+let lastPull = 0;
+const markSynced = () => { syncedSnap = snapshot(S()); };
+
+function redrawAll() {
+    if (panelOpen()) renderList(); else dirty = true;
+    refreshPreview();
+    drawMenu();
+}
+
+async function pullRemote(force = false) {
+    if (pulling || (!force && Date.now() - lastPull < 20000)) return;
+    pulling = true;
+    lastPull = Date.now();
+    try {
+        const r = await fetch('/api/settings/get', { method: 'POST', headers: getContext().getRequestHeaders(), body: '{}', cache: 'no-store' });
+        if (!r.ok) return;
+        const data = await r.json();
+        const remote = JSON.parse(data?.settings || '{}')?.extension_settings?.[MODULE];
+        if (!remote || !Array.isArray(remote.items)) return;
+        const remoteSnap = snapshot(remote);
+        const localSnap = snapshot(S());
+        if (remoteSnap === localSnap) { syncedSnap = localSnap; return; }
+        if (remoteSnap === syncedSnap) return; // 서버는 그대로고 이 기기만 바뀌었다: 곧 저장된다
+        const items = remote.items.filter((it) => it && typeof it.id === 'string');
+        const placements = remote.placements && typeof remote.placements === 'object' ? remote.placements : {};
+        if (localSnap === syncedSnap) {
+            // 이 기기에서는 바꾼 게 없다: 서버 것을 그대로 쓴다
+            S().items = structuredClone(items);
+            S().placements = structuredClone(placements);
+            syncedSnap = snapshot(S());
+            redrawAll();
+            toastr.info('다른 기기에서 바꾼 조각을 불러왔어요.', '🧩 조각 프롬 퍼즐');
+            return;
+        }
+        // 양쪽 다 바뀌었다: 이 기기 것은 그대로 두고, 서버에만 있는 조각과 자리를 더한다 (지운 건 되살아날 수 있지만 잃지는 않는다)
+        const have = new Set(S().items.map((it) => it.id));
+        const added = items.filter((it) => !have.has(it.id));
+        for (const it of added) S().items.push(structuredClone(it));
+        for (const [preset, map] of Object.entries(placements)) {
+            if (!map || typeof map !== 'object') continue;
+            const mine = S().placements[preset] ||= {};
+            for (const [id, pl] of Object.entries(map)) if (!(id in mine)) mine[id] = structuredClone(pl);
+        }
+        syncedSnap = remoteSnap;
+        redrawAll();
+        saveSettingsDebounced();
+        if (added.length) toastr.info(`다른 기기에서 넣은 조각 ${added.length}개를 합쳤어요.`, '🧩 조각 프롬 퍼즐');
+    } catch { /* 못 읽으면 다음에 다시 본다 */ } finally {
+        pulling = false;
+    }
+}
+
 /* ---------- 초기화 ---------- */
 
 jQuery(() => {
@@ -2155,6 +2227,7 @@ jQuery(() => {
     extension_settings[MODULE] = { items: [], placements: {}, ...saved };
     if (!Array.isArray(S().items)) S().items = [];
     if (!S().placements || typeof S().placements !== 'object') S().placements = {};
+    markSynced(); // 방금 서버에서 불러온 상태
 
     delete S().finderNamesOnly;
     delete S().finderScope;

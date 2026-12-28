@@ -357,3 +357,13 @@
 .jg-preview div{padding:1px 6px;border-radius:4px;white-space:nowrap}
 .jg-preview .ins{background:rgba(120,200,120,.22);font-weight:600}
 .jg-preview .dim{opacity:.5}
+
+/* 접기 단추: 보이는 화살표는 그대로, 눌리는 자리는 손잡이 옆 세로줄 전체로 넓힌다 (폰에서 잘 안 눌리던 것) */
+#jogak_panel .jg-card-head .jg-chev{display:grid;place-items:center;width:34px;height:40px;margin:0 -2px;transform:none;cursor:pointer;touch-action:manipulation;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none;border-radius:10px}
+#jogak_panel .jg-card-head .jg-chev i{transition:transform .15s}
+#jogak_panel .jg-card.jg-collapsed .jg-card-head .jg-chev{transform:none}
+#jogak_panel .jg-card.jg-collapsed .jg-card-head .jg-chev i{transform:rotate(-90deg)}
+#jogak_panel .jg-card-head .jg-chev:active{background:var(--jg-well)}
+@container jogak (max-width:290px){
+    #jogak_panel .jg-card-head .jg-chev{width:30px;margin:0 -3px}
+}

@@ -1674,7 +1674,8 @@ function buildUI() {
     applyMode();
     on(event_types.SETTINGS_UPDATED, applyMode);
     on(event_types.SETTINGS_UPDATED, keepCopySoon);
-    on(event_types.SETTINGS_UPDATED, markSynced); // 저장이 끝났으면 서버와 같다
+    on(event_types.SETTINGS_UPDATED, () => { markSynced(); pushSoon(); }); // 저장이 끝났으면 서버와 같다. 조각이 바뀌었으면 작은 파일에도 쓴다
+    setTimeout(syncAtStart, 6000);
     keepCopy();
     $('.jg-more').on('click', 'button', function () {
         const open = this.getAttribute('aria-expanded') !== 'true' && this.dataset.more;
@@ -2164,11 +2165,17 @@ function buildMenu() {
 
 // 조각은 실리 서버의 settings.json에 저장되지만, 열어 둔 화면은 처음 불러온 것만 들고 있다.
 // 그래서 폰을 켜 둔 채 PC에서 조각을 넣으면 폰에는 안 보이고, 폰이 설정을 저장하는 순간 PC에서 넣은 조각이 덮여 사라진다.
-// 화면으로 돌아오거나 패널을 열 때 서버 것을 읽어서, 이 기기에서 바꾼 게 없으면 서버 것으로 바꾸고, 둘 다 바뀌었으면 합친다.
-const snapshot = (o) => JSON.stringify([o?.items ?? null, o?.placements ?? null]);
+// settings.json을 통째로 다시 받으면 모든 프리셋·테마까지 딸려 와서 폰에서 느리다.
+// 그래서 조각만 담은 작은 파일(user/files)을 따로 두고, 저장할 때 같이 쓰고 화면으로 돌아올 때 그것만 읽는다.
+// 이 기기에서 바꾼 게 없으면 그 파일 것으로 바꾸고, 둘 다 바뀌었으면 합친다. 접힘 상태는 기기마다 따로 둔다.
+const SYNC_FILE = 'jogak-prom-sync.txt';
+const clean = (items) => (Array.isArray(items) ? items.map(({ collapsed, ...rest }) => rest) : null);
+const snapshot = (o) => JSON.stringify([clean(o?.items), o?.placements ?? null]);
 let syncedSnap = ''; // 서버와 같다고 아는 마지막 상태
+let pushedSnap = ''; // 파일에 마지막으로 쓴 상태
 let pulling = false;
 let lastPull = 0;
+let pushTimer;
 const markSynced = () => { syncedSnap = snapshot(S()); };
 
 function redrawAll() {
@@ -2177,35 +2184,62 @@ function redrawAll() {
     drawMenu();
 }
 
+async function readRemote() {
+    const r = await fetch(`/user/files/${SYNC_FILE}`, { cache: 'no-store' });
+    if (!r.ok) return null; // 아직 파일이 없다
+    const data = await r.json();
+    return data && Array.isArray(data.items) ? data : null;
+}
+
+// 실리가 설정을 저장한 뒤에만 부른다: 조각이 바뀌었을 때만 작은 파일을 새로 쓴다
+function pushSoon() {
+    clearTimeout(pushTimer);
+    pushTimer = setTimeout(pushRemote, 1500);
+}
+async function pushRemote() {
+    pushTimer = undefined;
+    const snap = snapshot(S());
+    if (snap === pushedSnap) return;
+    try {
+        const text = JSON.stringify({ items: S().items, placements: S().placements, at: Date.now() });
+        const b64 = await new Promise((ok, no) => {
+            const fr = new FileReader();
+            fr.onload = () => ok(String(fr.result).split(',')[1]);
+            fr.onerror = () => no(fr.error);
+            fr.readAsDataURL(new Blob([text], { type: 'text/plain' }));
+        });
+        const r = await fetch('/api/files/upload', { method: 'POST', headers: getContext().getRequestHeaders(), body: JSON.stringify({ name: SYNC_FILE, data: b64 }) });
+        if (r.ok) pushedSnap = snap;
+    } catch { /* 다음 저장 때 다시 쓴다 */ }
+}
+
 async function pullRemote(force = false) {
-    if (pulling || (!force && Date.now() - lastPull < 20000)) return;
+    if (pulling || (!force && Date.now() - lastPull < 15000)) return;
     pulling = true;
     lastPull = Date.now();
     try {
-        const r = await fetch('/api/settings/get', { method: 'POST', headers: getContext().getRequestHeaders(), body: '{}', cache: 'no-store' });
-        if (!r.ok) return;
-        const data = await r.json();
-        const remote = JSON.parse(data?.settings || '{}')?.extension_settings?.[MODULE];
-        if (!remote || !Array.isArray(remote.items)) return;
+        const remote = await readRemote();
+        if (!remote) return;
         const remoteSnap = snapshot(remote);
+        pushedSnap = remoteSnap;
         const localSnap = snapshot(S());
         if (remoteSnap === localSnap) { syncedSnap = localSnap; return; }
-        if (remoteSnap === syncedSnap) return; // 서버는 그대로고 이 기기만 바뀌었다: 곧 저장된다
+        if (remoteSnap === syncedSnap) { pushSoon(); return; } // 파일은 그대로고 이 기기만 바뀌었다
         const items = remote.items.filter((it) => it && typeof it.id === 'string');
         const placements = remote.placements && typeof remote.placements === 'object' ? remote.placements : {};
+        const folded = new Map(S().items.map((it) => [it.id, it.collapsed]));
         if (localSnap === syncedSnap) {
-            // 이 기기에서는 바꾼 게 없다: 서버 것을 그대로 쓴다
-            S().items = structuredClone(items);
+            // 이 기기에서는 바꾼 게 없다: 파일 것을 쓰되 접힘 상태는 이 기기 것을 둔다
+            S().items = items.map((it) => ({ ...structuredClone(it), collapsed: folded.has(it.id) ? folded.get(it.id) : true }));
             S().placements = structuredClone(placements);
             syncedSnap = snapshot(S());
             redrawAll();
             toastr.info('다른 기기에서 바꾼 조각을 불러왔어요.', '🧩 조각 프롬 퍼즐');
             return;
         }
-        // 양쪽 다 바뀌었다: 이 기기 것은 그대로 두고, 서버에만 있는 조각과 자리를 더한다 (지운 건 되살아날 수 있지만 잃지는 않는다)
-        const have = new Set(S().items.map((it) => it.id));
-        const added = items.filter((it) => !have.has(it.id));
-        for (const it of added) S().items.push(structuredClone(it));
+        // 양쪽 다 바뀌었다: 이 기기 것은 그대로 두고, 파일에만 있는 조각과 자리를 더한다 (지운 건 되살아날 수 있지만 잃지는 않는다)
+        const added = items.filter((it) => !folded.has(it.id));
+        for (const it of added) S().items.push({ ...structuredClone(it), collapsed: true });
         for (const [preset, map] of Object.entries(placements)) {
             if (!map || typeof map !== 'object') continue;
             const mine = S().placements[preset] ||= {};
@@ -2218,6 +2252,14 @@ async function pullRemote(force = false) {
     } catch { /* 못 읽으면 다음에 다시 본다 */ } finally {
         pulling = false;
     }
+}
+
+// 켤 때: settings.json에서 방금 읽은 것이 가장 새것이다. 파일이 없거나 다르면 한가할 때 새로 써 둔다
+function syncAtStart() {
+    readRemote().then((remote) => {
+        if (remote) pushedSnap = snapshot(remote);
+        if (S().items.length || remote) pushSoon();
+    }).catch(() => {});
 }
 
 /* ---------- 초기화 ---------- */

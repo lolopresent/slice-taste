@@ -552,7 +552,8 @@ test('source switch during assembly leaves injected entries until prompt ready, 
     assert.equal(d.messages().length, 2);
     await d.send();
     assert.equal(d.messages().length, 0);
-    assert.equal(d.checks.size, 0);
+    // 실제로 나간 요청(새 연결)을 그대로 확인한다
+    assert.equal(d.checks.get('X').state, 'ok');
     await d.begin();
     await d.send();
     assert.equal(d.checks.get('X').state, 'ok');
@@ -768,4 +769,69 @@ test('merged content and macros still verify per message after whitespace normal
     assert.equal(d.checks.get('marker2').state, 'unknown');
     assert.equal(d.checks.get('marker3').state, 'ok');
     assert.equal([...d.checks.values()].filter(c => c.state === 'ok').length, 8);
+});
+
+test('token count after a prompt toggle overlapping a real send keeps pieces until the real build reads them', async () => {
+    const d = device(server());
+    const x = d.item('X');
+    await d.begin();
+    await d.send();
+    assert.equal(d.checks.get('X').state, 'ok');
+    for (const order of [['dry', 'real'], ['real', 'dry']]) {
+        // 토글을 눌러 실리가 뒤에서 토큰을 세는 중에 전송을 누른다
+        await d.emit('GENERATION_STARTED', 'normal', {}, true);
+        await d.emit('GENERATION_STARTED', 'normal', {}, false);
+        for (const kind of order) await d.emit('GENERATE_AFTER_COMBINE_PROMPTS', { prompt: '', dryRun: kind === 'dry' });
+        d.manager.messages = { getChat: () => [] };
+        await d.emit('CHAT_COMPLETION_PROMPT_READY', { chat: [], dryRun: true });
+        assert.equal(d.messages().filter(m => m.content === x.text).length, 1, order.join(' → '));
+        await d.send();
+        assert.equal(d.checks.get('X').state, 'ok');
+        assert.equal(d.messages().filter(m => m.content === x.text).length, 0);
+    }
+});
+
+test('a send that could not be checked does not keep the previous success', async () => {
+    const d = device(server());
+    await d.begin();
+    await d.send();
+    assert.equal(d.checks.get('X').state, 'ok');
+    await d.begin();
+    // PROMPT_READY가 안 오고 끝난 전송
+    await d.emit('GENERATION_ENDED');
+    await d.run(10000);
+    assert.equal(d.checks.size, 0);
+    assert.match(d.last(), /확인하지 못했어요/);
+    assert.equal(d.messages().filter(m => m.content === d.item('X').text).length, 0);
+});
+
+test('AI placement request after a preset switch cannot end a real build early', async () => {
+    const d = device(server());
+    d.manager.messages = { getChat: () => [] }; // 실리는 처음 조립 전에도 이 자리를 둔다
+    await d.preset('B', 'b');
+    await d.begin();
+    // 자리 찾기(generateRaw)는 promptManager.messages를 바꾸지 않는다
+    await d.emit('CHAT_COMPLETION_PROMPT_READY', { chat: [{ role: 'user', content: 'raw' }], dryRun: false });
+    assert.equal(d.messages().filter(m => m.content === d.item('X').text).length, 1);
+    await d.send();
+    assert.equal(d.checks.get('X').state, 'ok');
+});
+
+test('a summary generation that ends inside the real send does not cancel its pieces', async () => {
+    const d = device(server());
+    d.manager.messages = { getChat: () => [] };
+    const x = d.item('X');
+    await d.emit('GENERATION_STARTED', 'normal', {}, false);
+    // 생성 전에 다른 확장이 요약(quiet)을 돌리고, 그게 끝나면서 GENERATION_ENDED를 보낸다
+    await d.emit('GENERATION_STARTED', 'quiet', {}, false);
+    await d.emit('GENERATE_AFTER_COMBINE_PROMPTS', { prompt: '', dryRun: false });
+    d.manager.messages = { getChat: () => [] };
+    await d.emit('CHAT_COMPLETION_PROMPT_READY', { chat: [], dryRun: false });
+    await d.emit('CHAT_COMPLETION_SETTINGS_READY', { type: 'quiet', messages: [] });
+    await d.emit('GENERATION_ENDED');
+    await d.emit('GENERATE_AFTER_COMBINE_PROMPTS', { prompt: '', dryRun: false });
+    assert.equal(d.messages().filter(m => m.content === x.text).length, 1);
+    await d.send();
+    assert.equal(d.checks.get('X').state, 'ok');
+    assert.equal(d.messages().filter(m => m.content === x.text).length, 0);
 });

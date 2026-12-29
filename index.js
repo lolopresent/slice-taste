@@ -397,7 +397,7 @@ function buildList(list, items) {
     append(groups.get(START));
     base.forEach((entry, i) => {
         append(groups.get(i * 2));
-        order.push({ ...entry });
+        order.push(entry); // 실리의 원래 항목을 그대로 둔다 (복사본으로 바꿔치지 않는다)
         append(groups.get(i * 2 + 1));
     });
     for (const [key, group] of groups) {
@@ -2594,17 +2594,45 @@ jQuery(() => {
     // Chat Completion은 getCombinedPrompt에서 빈 문자열을 바로 반환한다.
     // BEFORE는 건너뛰지만 AFTER는 prepareOpenAIMessages 바로 전에 온다.
     // 생성 시작 기록과 AFTER를 짝지어 별도 generateRaw 호출을 제외한다.
+    // 프롬프트 토글을 누르거나 프리셋을 바꾸면 실리가 뒤에서 토큰을 센다(건조 실행).
+    // 그게 실제 전송과 겹치면, 먼저 끝난 쪽이 조각을 빼 버려서 보내는 글에 조각이 빠졌다.
+    // 그래서 조립을 하나씩 따로 기록하고, 모든 조립이 끝났을 때만 조각을 뺀다.
     const afterCombine = event_types.GENERATE_AFTER_COMBINE_PROMPTS;
-    const pending = [];
+    const pending = []; // 시작했지만 아직 AFTER가 안 온 생성
+    const builds = []; // 조각을 넣고 아직 PROMPT_READY가 안 온 조립 { dryRun, send }
     let stopped = 0;
-    let building = 0; // 넣은 뒤 아직 PROMPT_READY가 안 온 본 생성 수 (건조 실행 포함)
-    let sends = 0; // 그중 실제로 보내는 것 (빠짐 검사용)
+    let unverified = false; // 보낸 글을 아직 확인하지 못한 전송이 있다
+    let waiting = false;
+    let watchdog;
+    const dropReal = (list) => {
+        for (let i = list.length - 1; i >= 0; i--) if (!list[i].dryRun) list.splice(i, 1);
+    };
+    const settle = () => {
+        if (builds.length) return;
+        clearTimeout(watchdog);
+        watchdog = undefined;
+        strip();
+    };
+    // 확인하지 못한 전송이 있으면 지난번 '적용됨'을 그대로 두지 않는다
+    const forgetCheck = (note) => {
+        if (!unverified) return;
+        unverified = false;
+        waiting = false;
+        checks.clear();
+        lastCheck = note;
+        if (missToast) toastr.clear(missToast);
+        missToast = undefined;
+        drawMenu();
+        drawChecks();
+        redrawQuick?.();
+    };
     const insertNow = async (type, dryRun) => {
         if (main_api !== 'openai') return;
         // 캐릭터 없이 하는 토큰 세기는 PROMPT_READY 없이 끝난다
         if (dryRun && !openai.promptManager?.activeCharacter) return;
+        const send = !dryRun && type !== 'quiet';
         // 실리는 이름부터 바꾸고 나중에 새 배열을 설치한다. 실제 전송은 전환 완료 후 조립한다.
-        if (!dryRun && type !== 'quiet' && switchingPreset && openai.getPresetApplicationPromise) {
+        if (send && switchingPreset && openai.getPresetApplicationPromise) {
             const started = stopped;
             let epoch;
             do {
@@ -2613,17 +2641,27 @@ jQuery(() => {
             } while (epoch !== presetEpoch && switchingPreset);
             if (started !== stopped || main_api !== 'openai') return;
         }
-        if (!building) seenBuild = openai.promptManager?.messages;
-        building++;
-        if (type === 'quiet') return;
-        if (!dryRun) sends++;
+        if (!builds.length) seenBuild = openai.promptManager?.messages;
+        builds.push({ dryRun, send });
+        if (type === 'quiet') return; // 요약 같은 뒤쪽 생성에는 넣지 않지만, 그 조립이 끝나는 건 센다
+        if (send) {
+            unverified = true;
+            waiting = false;
+        }
         inject();
+        // PROMPT_READY가 끝내 안 오면(오류 등) 조각이 프롬프트 목록에 남지 않게 한다
+        clearTimeout(watchdog);
+        watchdog = setTimeout(() => {
+            builds.length = 0;
+            settle();
+        }, 30000);
     };
     on(event_types.GENERATION_STARTED, (type, _options, dryRun) => {
-        if (type !== 'quiet' && !dryRun) pending.length = 0;
+        if (type !== 'quiet' && !dryRun) dropReal(pending); // 토큰 세기는 그대로 둔다
         if (main_api !== 'openai') return;
         if (!afterCombine) return insertNow(type, !!dryRun);
         pending.push({ type, dryRun: !!dryRun });
+        if (pending.length > 16) pending.shift(); // 중간에 멈춘 생성의 기록이 쌓이지 않게
     });
     on(afterCombine, (data) => {
         if (main_api !== 'openai' || data?.prompt) return; // 별도 텍스트 생성
@@ -2632,34 +2670,38 @@ jQuery(() => {
         const [entry] = pending.splice(index, 1);
         return insertNow(entry.type, entry.dryRun);
     });
-    on(event_types.GENERATION_STOPPED, () => { stopped++; pending.length = 0; });
     on(event_types.PRESET_RENAMED, (e) => {
         if (e?.apiId === 'openai') renamePreset(e.oldName, e.newName);
     });
     on(event_types.CHAT_COMPLETION_PROMPT_READY, (data) => {
-        if (!building || !fromPromptBuild(data)) return; // generateRaw: 넣은 조각도, 검사할 것도 그대로 둔다
-        building = Math.max(0, building - 1);
-        if (sends && !data?.dryRun && Array.isArray(data?.chat)) {
-            sends--;
+        if (!fromPromptBuild(data)) return; // generateRaw: 넣은 조각도, 검사할 것도 그대로 둔다
+        // 토큰 세기와 실제 전송은 dryRun으로 가린다. 안쪽에서 시작한 생성이 먼저 끝난다
+        const index = builds.findLastIndex(b => b.dryRun === !!data?.dryRun);
+        if (index < 0) return;
+        const [build] = builds.splice(index, 1);
+        if (build.send) {
             // 다른 확장이 그 뒤에 내용을 바꿀 수 있어서, AI에게 보내기 바로 직전의 글로 확인한다
             if (sendEvent) {
                 waiting = connection();
                 eventSource.makeLast?.(sendEvent, checkSent);
-            } else verify(data.chat);
+            } else {
+                unverified = false;
+                verify(data.chat);
+            }
         }
-        // 같이 조립 중인 본 생성이 있으면 그게 끝날 때까지 둔다
-        if (!building) {
-            sends = 0;
-            strip();
+        settle(); // 같이 조립 중인 것이 있으면 그게 끝날 때까지 둔다
+        // 실리는 조각이 들어 있는 채로 프롬프트 목록을 그린다. 목록을 보고 있으면 뺀 뒤 다시 그린다
+        if (build.send && !builds.length && document.getElementById('completion_prompt_manager_list')?.offsetParent) {
+            try { openai.promptManager?.render?.(false); } catch { /* 다음에 그릴 때 맞춰진다 */ }
         }
     });
     const sendEvent = event_types.CHAT_COMPLETION_SETTINGS_READY;
-    let waiting = false;
     // 요약·번역처럼 뒤에서 따로 보내는 요청(quiet)은 건너뛴다
     const checkSent = (data) => {
         if (!waiting || data?.type === 'quiet' || !Array.isArray(data?.messages)) return;
         if (!matchesConnection(waiting, data) || !matchesConnection(waiting, connection())) return;
         waiting = false;
+        unverified = false;
         verify(data.messages, data);
     };
     on(sendEvent, checkSent);
@@ -2674,7 +2716,6 @@ jQuery(() => {
     };
     const connectionChanged = () => {
         waiting = false;
-        sends = 0;
         checks.clear();
         lastCheck = '';
         if (missToast) toastr.clear(missToast);
@@ -2685,27 +2726,44 @@ jQuery(() => {
     on(event_types.CHATCOMPLETION_SOURCE_CHANGED, connectionChanged);
     on(event_types.CHATCOMPLETION_MODEL_CHANGED, connectionChanged);
     on(event_types.CONNECTION_PROFILE_LOADED, connectionChanged);
-    // 무슨 일이 있어도 생성이 끝나면 뺀다
-    const stripAll = () => {
-        waiting = false;
-        building = 0;
-        sends = 0;
-        strip();
+    // 생성이 끝나면 확인 못 한 전송을 정리한다.
+    // 다른 확장이 본 생성 안에서 돌린 요약(quiet)도 끝날 때 이 이벤트를 보내므로, 아직 조립 중인 본 생성은 건드리지 않는다.
+    const ended = () => {
+        settle();
+        forgetCheck(`<i class="fa-solid fa-circle-question"></i> ${wrap('지난 전송은¦보낸 글을 확인하지 못했어요')}`);
     };
-    on(event_types.GENERATION_ENDED, () => { pending.length = 0; stripAll(); });
-    on(event_types.GENERATION_STOPPED, stripAll);
+    on(event_types.GENERATION_ENDED, () => {
+        const open = builds.filter(b => !b.dryRun);
+        if (!open.length) return ended();
+        // 조금 기다려도 그 조립이 안 끝나면 멈춘 것으로 본다
+        setTimeout(() => {
+            if (!open.some(b => builds.includes(b))) return;
+            for (const b of open) if (builds.includes(b)) builds.splice(builds.indexOf(b), 1);
+            ended();
+        }, 10000);
+    });
+    on(event_types.GENERATION_STOPPED, () => {
+        stopped++;
+        dropReal(pending);
+        dropReal(builds);
+        settle();
+        forgetCheck('');
+        waiting = false;
+    });
     on(event_types.OAI_PRESET_CHANGED_BEFORE, () => {
         switchingPreset++;
         presetEpoch++;
         clearTimeout(findTimer);
         finding.clear();
-        stripAll();
+        // 바뀌기 전 목록으로 하던 조립은 버린다 (실제 전송은 전환이 끝난 뒤 다시 조립한다)
+        builds.length = 0;
+        waiting = false;
+        settle();
     });
     on(event_types.OAI_PRESET_CHANGED_AFTER, () => {
         switchingPreset = Math.max(0, switchingPreset - 1);
         if (switchingPreset) return;
         promptMap = mappedPrompts = null;
-        seenBuild = undefined;
         cleanLeftovers();
         failed.clear();
         checks.clear();

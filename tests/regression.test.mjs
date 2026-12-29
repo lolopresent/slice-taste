@@ -94,7 +94,7 @@ function device(db, settings = initial(), storage = new Map()) {
             throw Error('Unexpected request ' + url);
         },
     };
-    const load = new Function(...Object.keys(host), body + '\nreturn { S, pullRemote, pushRemote, syncAtStart, activeItems, putHtml, spotHtml, pressPut, checks, findPlaces, promptName, last: () => lastCheck, rememberFolds: typeof rememberFolds === "function" && rememberFolds };');
+    const load = new Function(...Object.keys(host), body + '\nreturn { S, matched, previewHtml, syncRows, itemHtml, pullRemote, pushRemote, syncAtStart, activeItems, putHtml, spotHtml, pressPut, checks, findPlaces, promptName, last: () => lastCheck, rememberFolds: typeof rememberFolds === "function" && rememberFolds };');
     const api = load(...Object.values(host));
     async function preset(name, id) {
         oai.preset_settings_openai = name;
@@ -615,4 +615,157 @@ test('nested root messages handled even on hosts that also emit BEFORE', async (
     await d.send();
     assert.equal(d.messages().length, 0);
     assert.equal(d.checks.get('X')?.state, 'ok');
+});
+
+test('14 pieces across presets and models: same anchor, auto/manual, depth, disabled, linked and merged', async () => {
+    const make = (id, anchor, where = 'after', extra = {}) => ({
+        ...piece(id), text: '[[part-' + id + ']]', placement: { anchor, where }, ...extra,
+    });
+    const items = [
+        make('start', '__start__'), make('before1', 'a', 'before'), make('before2', 'a', 'before'),
+        make('X', 'a'), make('Y', 'a'), make('name', 'missing'), make('d1', '__depth__:2'),
+        make('d2', '__depth__:2'), make('user', '__depth__:1', 'after', { role: 'user' }),
+        make('auto', '__end__', 'after', { auto: true, autoPlacements: { B: { anchor: 'b', where: 'before' } } }),
+        make('onlyA', '__end__', 'after', { presets: ['A'] }),
+        make('onlyBC', '__end__', 'after', { presets: ['B', 'C'] }),
+        make('off', '__end__', 'after', { enabled: false }), make('last', '__end__'),
+    ];
+    for (const it of items.slice(1, 6)) it.placement.anchorName = 'Role';
+    const d = device(server(), { items, placements: { B: { X: { anchor: '__start__' } } } });
+    for (const [i, route] of [...routes, routes[0]].entries()) {
+        const preset = 'ABCABA'[i];
+        await d.preset(preset, preset.toLowerCase());
+        await connect(d, ...route);
+        for (const model of ['model-1', 'model-2']) {
+            d.oai.model = model;
+            await d.emit('CHATCOMPLETION_MODEL_CHANGED', model);
+            for (const merge of [false, true]) {
+                for (const enabled of [true, false, true]) {
+                    if (d.item('X').enabled !== enabled) d.clickToggle('X');
+                    await d.begin();
+                    const ids = d.manager.order.map(row => row.identifier.replace(/^jogak_prom_/, ''));
+                    const expected = ['start', ...(enabled && preset === 'B' ? ['X'] : []), 'before1', 'before2',
+                        ...(preset === 'B' ? ['auto'] : []), preset.toLowerCase(), ...(enabled && preset !== 'B' ? ['X'] : []),
+                        'Y', 'name', 'd1', 'd2', 'user', ...(preset === 'B' ? [] : ['auto']),
+                        preset === 'A' ? 'onlyA' : 'onlyBC', 'last'];
+                    assert.deepEqual(ids, expected);
+                    const prompts = d.manager.serviceSettings.prompts;
+                    for (const id of ['d1', 'd2', 'user']) {
+                        const p = prompts.find(p => p.identifier === 'jogak_prom_' + id);
+                        assert.equal(p.injection_position, 1);
+                        assert.equal(p.injection_depth, id === 'user' ? 1 : 2);
+                    }
+                    const data = await request(d);
+                    const wanted = expected.filter(id => id !== preset.toLowerCase());
+                    assert.deepEqual(data.messages.map(m => m.content), wanted.map(id => d.item(id).text));
+                    if (merge) data.messages = [{ role: 'system', content: data.messages.map(m => m.content).join('\n') }];
+                    await d.emit('CHAT_COMPLETION_SETTINGS_READY', data);
+                    assert.equal(d.checks.size, wanted.length);
+                    for (const id of wanted) assert.equal(d.checks.get(id)?.state, 'ok');
+                    await d.emit('GENERATION_ENDED');
+                    assert.equal(prompts.length, 1);
+                    assert.equal(d.manager.order.length, 1);
+                }
+            }
+        }
+    }
+});
+
+test('search and verification caches track edits, groups, renames and remote replacements', async () => {
+    const db = server(), d = device(db);
+    const find = q => d.matched({ q, group: null }).map(it => it.id);
+    assert.deepEqual(find('tEXt X'), ['X']);
+    await d.begin();
+    await d.send();
+    Object.assign(d.item('X'), { text: '새 본문', name: '이름', group: '우주' });
+    assert.deepEqual(find('text x'), []);
+    for (const q of ['새본문', '이름', '우주']) assert.deepEqual(find(q), ['X']);
+    await d.begin();
+    await d.send([{ content: 'text X' }, { content: 'text Y' }]);
+    assert.equal(d.checks.get('X').state, 'miss');
+    db.file.items[1].text = '서버에서 수정';
+    await d.pullRemote(true);
+    assert.deepEqual(find('서버에서수정'), ['Y']);
+    assert.deepEqual(find('text Y'), []);
+    await d.begin();
+    await d.send();
+    assert.equal(d.checks.get('Y').state, 'ok');
+});
+
+test('render batch shares order only until next draw, and handles duplicate names and disabled previews', async () => {
+    const d = device(server());
+    d.oai.prompts.push({ identifier: 'b', name: 'Role' });
+    d.manager.order.push({ identifier: 'b', enabled: true });
+    d.state.placements.A.X = { anchor: 'missing', anchorName: 'Role', where: 'before' };
+    const render = () => {
+        const list = { firstElementChild: null };
+        d.syncRows(list, '.jg-card', d.state.items, d.itemHtml);
+        return list.innerHTML;
+    };
+    const html = render();
+    assert.equal((html.match(/class="jg-nearby"/g) || []).length, 2);
+    assert.match(html, /기준 항목을 찾을 수 없음/);
+    await d.begin();
+    assert.deepEqual(d.manager.order.map(e => e.identifier), ['a', 'b', 'jogak_prom_X', 'jogak_prom_Y']);
+    await d.send();
+    d.item('X').name = 'renamed';
+    d.item('Y').enabled = false;
+    d.state.placements.A.X = { anchor: '__start__' };
+    assert.match(render(), /renamed/);
+    assert.doesNotMatch(d.previewHtml(), /▶ Y/);
+    await d.begin();
+    assert.deepEqual(d.manager.order.map(e => e.identifier), ['jogak_prom_X', 'a', 'b']);
+    await d.send();
+});
+
+test('500 pieces preserve all enabled IDs and cleanup, including labels with punctuation', async () => {
+    const items = Array.from({ length: 500 }, (_, i) => ({
+        ...piece('id-' + i), enabled: i % 5 !== 4, text: '[[unique/' + i + ']]',
+        placement: { anchor: i % 2 ? 'one|two' : '__end__', where: 'before' },
+    }));
+    const d = device(server(), { items, placements: {} });
+    await d.preset('new', 'one|two');
+    await d.begin();
+    const messages = d.messages();
+    const expected = items.filter(it => it.enabled).map(it => it.text);
+    assert.equal(messages.length, 400);
+    assert.deepEqual(messages.map(m => m.content).sort(), expected.sort());
+    messages.splice(5, 1);
+    await d.send(messages);
+    assert.equal([...d.checks.values()].filter(c => c.state === 'miss').length, 1);
+    assert.equal(d.manager.order.length, 1);
+    assert.equal(d.manager.serviceSettings.prompts.length, 1);
+});
+
+test('local backup and small file round trip quotes, curly braces and unicode intact', async () => {
+    const db = server(), storage = new Map(), data = initial();
+    data.items[0].text = '🌌 "line"\n{{user}} }{';
+    const d = device(db, data, storage);
+    const backup = JSON.parse(storage.get('jogak_prom_copy'));
+    assert.equal(backup.type, 'jogak-prom');
+    assert.deepEqual(backup.items, data.items);
+    d.item('X').text += '!';
+    await d.save();
+    assert.equal(db.file.items[0].text, data.items[0].text + '!');
+    assert.equal('collapsed' in db.file.items[0], false);
+});
+
+test('merged content and macros still verify per message after whitespace normalization', async () => {
+    const items = Array.from({ length: 10 }, (_, i) => piece('marker' + i));
+    items[0].text = 'first part {{char}} second part';
+    items[1].text = 'left {{user}} right';
+    items[2].text = '{{user}}';
+    items[3].text = '줄바꿈\n\t공백 테스트';
+    const d = device(server(), { items, placements: {} });
+    await d.begin();
+    await d.send([
+        { content: 'left\nfirst\tpart Jay second   part' },
+        { content: [{ text: 'right' }, { text: '줄바꿈 공백\u00a0테스트' }] },
+        { content: items.slice(4).map(it => it.text).join('\n') },
+    ]);
+    assert.equal(d.checks.get('marker0').state, 'ok');
+    assert.equal(d.checks.get('marker1').state, 'miss');
+    assert.equal(d.checks.get('marker2').state, 'unknown');
+    assert.equal(d.checks.get('marker3').state, 'ok');
+    assert.equal([...d.checks.values()].filter(c => c.state === 'ok').length, 8);
 });

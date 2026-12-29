@@ -134,6 +134,11 @@ function restoreFolds() {
     } catch { /* 이전 설정 그대로 사용 */ }
 }
 
+// 비어 있지 않은 두 객체의 JSON을 합쳐 큰 본문을 두 번 직렬화하지 않는다.
+function withMetadata(body, fields) {
+    return body.slice(0, -1) + ',' + JSON.stringify(fields).slice(1);
+}
+
 const COPY_KEY = 'jogak_prom_copy';
 const packed = () => ({ type: 'jogak-prom', saved: new Date().toISOString(), items: S().items, placements: S().placements });
 
@@ -153,7 +158,7 @@ function keepCopy() {
         // 저장 시각은 빼고 비교한다. 내용이 그대로면 시각만 바뀐 걸 다시 쓸 필요가 없다
         const body = JSON.stringify({ items: S().items, placements: S().placements });
         if (body === lastCopy) return;
-        localStorage.setItem(COPY_KEY, JSON.stringify(packed()));
+        localStorage.setItem(COPY_KEY, withMetadata(body, { type: 'jogak-prom', saved: new Date().toISOString() }));
         lastCopy = body;
     } catch { /* 저장 공간이 없으면 넘어간다 */ }
 }
@@ -278,22 +283,22 @@ function turnOn(it) {
 
 let trial = null; // 적용하면 어떻게 되는지 미리 보여 줄 때만 잠깐 쓴다
 
-function getPlacement(itemId) {
-    if (trial?.id === itemId) return trial.pl;
-    const it = S().items.find((x) => x.id === itemId);
-    return (it?.auto && foundPlacement(it))
-        || S().placements[currentPreset()]?.[itemId]
-        || it?.placement
+function getPlacement(it) {
+    if (trial?.id === it.id) return trial.pl;
+    return (it.auto && foundPlacement(it))
+        || S().placements[currentPreset()]?.[it.id]
+        || it.placement
         || { anchor: END, anchorName: '', where: 'after' };
 }
 
 function setPlacement(itemId, patch) {
     const it = S().items.find((x) => x.id === itemId);
+    if (!it) return;
     const preset = currentPreset();
-    const next = { ...getPlacement(itemId), ...patch };
+    const next = { ...getPlacement(it), ...patch };
     const placements = Object.hasOwn(S().placements, preset) ? S().placements[preset] : {};
     S().placements = { ...S().placements, [preset]: { ...placements, [itemId]: next } };
-    if (it) it.placement = next; // 자리를 안 정한 다른 프롬프트에서도 이 자리를 쓴다
+    it.placement = next; // 자리를 안 정한 다른 프롬프트에서도 이 자리를 쓴다
 }
 
 /* ---------- 프롬프트 연결 ---------- */
@@ -358,41 +363,47 @@ function resolveAnchorId(out, pl) {
     return null;
 }
 
+// 한 번의 조립 안에서만 색인을 쓴다. 토글이나 프리셋이 바뀌면 다음 조립에 바로 반영된다.
 function buildList(list, items) {
-    const out = list
-        .filter((e) => !String(e.identifier).startsWith(PREFIX))
-        .map((e) => ({ ...e }));
-
-    const groups = new Map();
-    const inserted = [];
+    const base = list.filter(e => !String(e.identifier).startsWith(PREFIX));
+    const positions = new Map();
+    base.forEach((e, i) => {
+        if (!positions.has(e.identifier)) positions.set(e.identifier, i);
+    });
+    let names;
     const anchors = new Map();
+    const groups = new Map();
     for (const it of items) {
-        const pl = getPlacement(it.id);
-        // 기준 항목이 없는 프롬프트에서도 빠지지 않고 맨 끝에 들어간다
-        const anchorId = resolveAnchorId(out, pl) ?? END;
-        inserted.push(it);
-        anchors.set(it.id, anchorId);
-        const where = isFixed(anchorId) ? 'after' : pl.where;
-        const key = `${anchorId}|${where === 'before' ? 'before' : 'after'}`;
-        if (!groups.has(key)) groups.set(key, []);
-        groups.get(key).push(it.id);
-    }
-
-    for (const [key, ids] of groups) {
-        const cut = key.lastIndexOf('|');
-        const anchorId = key.slice(0, cut);
-        const where = key.slice(cut + 1);
-        let idx;
-        if (anchorId === START) idx = 0;
-        else if (isFixed(anchorId)) idx = out.length;
-        else {
-            idx = out.findIndex((e) => e.identifier === anchorId);
-            if (idx < 0) idx = out.length;
-            else if (where === 'after') idx += 1;
+        const pl = getPlacement(it);
+        let anchor = pl.anchor;
+        if (!isFixed(anchor) && !positions.has(anchor)) {
+            if (pl.anchorName && !names) {
+                names = new Map();
+                for (const e of base) {
+                    const name = promptName(e.identifier);
+                    names.set(name, names.has(name) ? null : e.identifier);
+                }
+            }
+            anchor = (pl.anchorName && names?.get(pl.anchorName)) || END;
         }
-        out.splice(idx, 0, ...ids.map((id) => ({ identifier: PREFIX + id, enabled: true })));
+        anchors.set(it.id, anchor);
+        // 맨 처음, 각 토글 직전·직후, 마지막(깊이별 묶음 포함)을 구분한다.
+        const key = isFixed(anchor) ? anchor : positions.get(anchor) * 2 + (pl.where === 'before' ? 0 : 1);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push({ identifier: PREFIX + it.id, enabled: true });
     }
-    return { order: out, inserted, anchors };
+    const order = [];
+    const append = (group) => { if (group) for (const entry of group) order.push(entry); };
+    append(groups.get(START));
+    base.forEach((entry, i) => {
+        append(groups.get(i * 2));
+        order.push({ ...entry });
+        append(groups.get(i * 2 + 1));
+    });
+    for (const [key, group] of groups) {
+        if (typeof key === 'string' && key !== START) append(group);
+    }
+    return { order, inserted: items, anchors };
 }
 
 /* ---------- 주입 / 제거 (메모리 상에서만, 프롬프트 파일은 건드리지 않음) ---------- */
@@ -401,9 +412,13 @@ function strip() {
     // 프리셋 전환으로 배열이 교체돼도 실제로 주입했던 배열에서 지운다.
     for (const arr of new Set([injectedPrompts, injectedOrder, promptList()])) {
         if (!Array.isArray(arr)) continue;
-        for (let i = arr.length - 1; i >= 0; i--) {
-            if (String(arr[i]?.identifier).startsWith(PREFIX)) arr.splice(i, 1);
+        let kept = 0;
+        for (let i = 0; i < arr.length; i++) {
+            if (String(arr[i]?.identifier).startsWith(PREFIX)) continue;
+            if (kept !== i) arr[kept] = arr[i];
+            kept++;
         }
+        if (kept < arr.length) arr.length = kept;
     }
     injectedOrder = injectedPrompts = undefined;
 }
@@ -567,6 +582,7 @@ function promptRows(order) {
 // 대략 몇 토큰을 읽는지 (목록 + 내용)
 let tokenMemo = {};
 function presetTokens() {
+    if (renderBatch?.tokens) return renderBatch.tokens;
     const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX));
     const sizes = new Map((promptList() || []).map((x) => [x.identifier, x.content?.length ?? 0]));
     const key = `${currentPreset()}|${order.map((e) => (e.enabled === false ? '-' : sizes.get(e.identifier))).join()}`;
@@ -576,6 +592,7 @@ function presetTokens() {
         const count = (text.length - wide) / 4 + wide / 1.3;
         tokenMemo = { key, text: count < 1000 ? '1,000토큰 이하' : `약 ${(Math.round(count / 100) * 100).toLocaleString()}토큰` };
     }
+    if (renderBatch) renderBatch.tokens = tokenMemo.text;
     return tokenMemo.text;
 }
 
@@ -627,8 +644,9 @@ function errorText(error) {
 // direct: 새 프롬프트에서 알아서 찾을 때는 적용 버튼 없이 바로 그 자리로 들어간다
 async function findPlaces(items, direct = false) {
     items = items.filter((it) => it.text.trim() && !finding.has(it.id));
+    if (!items.length) return;
     const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX)).map((e) => ({ ...e }));
-    if (!items.length || !order.length) return;
+    if (!order.length) return;
     const preset = currentPreset();
     const epoch = presetEpoch;
     const by = finderLabel();
@@ -642,15 +660,21 @@ async function findPlaces(items, direct = false) {
     for (const it of items) {
         finding.add(it.id);
         failed.delete(it.id);
-        redrawCard(it);
     }
+    redrawCards(items);
     try {
         const list = parseFinder(await askFinder(maskMacros(`PROMPT LIST\n${rows.join('\n')}${contents ? `\n\nPROMPT CONTENTS\n${contents}` : ''}\n\nSNIPPETS\n${snippets.join('\n')}`)));
         if (epoch !== presetEpoch) return;
+        const current = new Map(S().items.map(it => [it.id, it]));
+        const hits = new Map();
+        for (const hit of list) {
+            const n = Number(hit?.snippet);
+            if (!hits.has(n)) hits.set(n, hit);
+        }
         items.forEach((original, i) => {
-            const it = S().items.find(item => item.id === original.id);
+            const it = current.get(original.id);
             if (!it || signOf(it) !== signs[i]) return;
-            const hit = list.find((x) => Number(x.snippet) === i + 1);
+            const hit = hits.get(i + 1);
             const index = Number(hit?.index) - 1;
             const depth = hit?.index == null && hit?.depth != null && /^\d{1,2}$/.test(String(hit.depth)) ? Number(hit.depth) : null;
             if (!order[index] && depth === null) {
@@ -677,12 +701,12 @@ async function findPlaces(items, direct = false) {
         console.warn('[조각프롬] 자리 찾기 실패', error);
         for (const it of items) failed.set(it.id, errorText(error));
     }
-    for (const it of items) {
-        finding.delete(it.id);
-        const current = S().items.find(item => item.id === it.id);
-        if (current) redrawCard(current);
-    }
+    const ids = new Set(items.map(it => it.id));
+    for (const id of ids) finding.delete(id);
+    const updated = S().items.filter(it => ids.has(it.id));
+    redrawCards(updated);
     refreshPreview();
+    return updated;
 }
 
 // 한 번이라도 찾아 본 조각프롬은 처음 쓰는 프롬프트에서 알아서 한 번 찾는다
@@ -696,13 +720,13 @@ function findForNewPreset() {
             && (Object.keys(it.autoPlacements ?? {}).length || Object.keys(it.proposals ?? {}).length)
             && !proposalOf(it)
             && (!foundPlacement(it) || resolveAnchorId(order, foundPlacement(it)) === null));
+        if (!items.length) return;
         const preset = currentPreset();
         const epoch = presetEpoch;
-        findPlaces(items, true).then(() => {
-            if (epoch !== presetEpoch || preset !== currentPreset()) return;
-            const ready = items.filter(({ id }) => !failed.has(id)
-                && S().items.find(it => it.id === id)?.autoPlacements?.[preset]).length;
-            const missed = items.filter((it) => failed.has(it.id)).length;
+        findPlaces(items, true).then(updated => {
+            if (!updated || epoch !== presetEpoch || preset !== currentPreset()) return;
+            const ready = updated.filter(it => !failed.has(it.id) && it.autoPlacements?.[preset]).length;
+            const missed = updated.filter(it => failed.has(it.id)).length;
             if (ready) toastr.success(`“${preset}”에서 조각 ${ready}개의 자리를 찾았어요.`, '🧩 조각 프롬 퍼즐', { escapeHtml: true });
             if (missed) toastr.warning(`조각 ${missed}개는 명당을 못 찾아서 정해 둔 자리나 맨 끝에 들어가요.`, '🧩 조각 프롬 퍼즐');
             drawMenu();
@@ -821,7 +845,7 @@ function paintReview() {
 function placeText(it) {
     const order = baseOrder();
     if (!order?.length) return '';
-    const pl = getPlacement(it.id);
+    const pl = getPlacement(it);
     const id = resolveAnchorId(order, pl) ?? END;
     if (id === START) return '맨 처음';
     if (id === END) return '맨 끝';
@@ -848,26 +872,40 @@ function proposalHtml(it) {
     }
 }
 
+// 같은 화면을 그리는 동안에만 켜진 조각들의 순서와 위치를 공유한다.
+// 꺼진 조각과 AI 제안은 개별 미리보기이므로 공유하지 않는다.
+let renderBatch;
 function nearbyHtml(it, title = '') {
     const order = baseOrder();
     if (!order?.length) return '';
-    const items = S().items.filter((x) => x === it || (x.enabled && x.text.trim() && linkedHere(x)));
-    const list = buildList(order, items).order;
-    const at = list.findIndex((e) => e.identifier === PREFIX + it.id);
-    if (at < 0) return '';
-    const live = it.enabled && it.text.trim() && linkedHere(it) && !S().off;
+    const active = it.enabled && it.text.trim() && linkedHere(it);
+    const live = active && !S().off;
     const head = `<p>${title || (live ? '지금 이 자리에 들어가요' : '적용하면 이 자리에 들어가요')}</p>`;
-    const depth = ownDepth(getPlacement(it.id).anchor);
+    const depth = ownDepth(getPlacement(it).anchor);
     if (depth !== null) {
         const me = `<div class="me"><span>▶</span><b>${esc(it.name || '이름 없음')}</b></div>`;
         const rest = depth ? `<div><span>↓</span>마지막 메시지 ${depth}개</div>` : '';
         return `<div class="jg-nearby">${head}<div><span>↑</span>${depth ? '그 전 대화' : '지금까지의 대화'}</div>${me}${rest}</div>`;
     }
+    const cache = active && !trial ? renderBatch : null;
+    let list = cache?.list;
+    if (!list) {
+        const items = S().items.filter(x => x === it || (x.enabled && x.text.trim() && linkedHere(x)));
+        list = buildList(order, items).order;
+        if (cache) {
+            cache.list = list;
+            cache.positions = new Map(list.map((e, i) => [e.identifier, i]));
+            cache.names = new Map(items.map(x => [PREFIX + x.id, x.name]));
+        }
+    }
+    const at = cache ? cache.positions.get(PREFIX + it.id) : list.findIndex(e => e.identifier === PREFIX + it.id);
+    if (at == null || at < 0) return '';
     const from = Math.max(0, at - 2);
     const rows = list.slice(from, at + 3).map((e, i) => {
         const me = from + i === at;
         const own = String(e.identifier).startsWith(PREFIX);
-        const name = own ? S().items.find((x) => PREFIX + x.id === e.identifier)?.name : promptName(e.identifier);
+        const name = !own ? promptName(e.identifier) : cache ? cache.names.get(e.identifier)
+            : S().items.find(x => PREFIX + x.id === e.identifier)?.name;
         return `<div class="${me ? 'me' : ''} ${e.enabled === false ? 'dim' : ''}"><span>${from + i + 1}</span>${me ? `<b>${esc(name || '이름 없음')}</b>` : esc(name || '이름 없음')}${e.enabled === false ? ' (꺼짐)' : ''}</div>`;
     });
     return `<div class="jg-nearby">${head}${rows.join('')}</div>`;
@@ -880,6 +918,9 @@ let lastCheck = '';
 let missToast;
 
 // 매크로는 보낼 때 다른 글로 바뀌므로, 매크로를 뺀 나머지 글이 다 있는지 본다
+// 일반 띄어쓰기는 건드리지 않고 줄바꿈·탭이나 연속 공백만 바꾼다.
+const normalizeSpacing = text => text.replace(/\s{2,}|[^\S ]/g, ' ');
+
 function piecesOf(text) {
     const CUT = '\u0000';
     let rest = text.replace(/<%[\s\S]*?%>/g, CUT);
@@ -891,7 +932,7 @@ function piecesOf(text) {
         rest = rest.replace(/\{\{(?:(?!\{\{|\}\})[\s\S])*\}\}/g, CUT);
     }
     return rest.split(/\u0000|<(?:USER|BOT|CHAR|GROUP|CHARIFNOTGROUP)>/i)
-        .map((x) => x.replace(/\s+/g, ' ').trim())
+        .map((x) => normalizeSpacing(x).trim())
         .filter((x) => x.length > 1);
 }
 
@@ -905,19 +946,37 @@ function matchesConnection(expected, actual) {
         !expected[key] || !actual[key] || expected[key] === actual[key]);
 }
 
+const pieceCache = new WeakMap();
+function verificationPieces(it) {
+    let entry = pieceCache.get(it);
+    if (entry?.text !== it.text) {
+        entry = { text: it.text, pieces: piecesOf(it.text) };
+        pieceCache.set(it, entry);
+    }
+    return entry.pieces;
+}
+
 function verify(chat, request = {}) {
-    const messages = chat.map((m) => (Array.isArray(m.content) ? m.content.map((c) => c?.text ?? '').join(' ') : String(m.content ?? '')).replace(/\s+/g, ' '));
     const items = activeItems();
+    // 독립 메시지는 원문으로 바로 확인한다. 합쳐졌거나 변환된 경우에만 공백을 정리한다.
+    const raw = items.length ? chat.map(m => Array.isArray(m.content)
+        ? m.content.map(c => c?.text ?? '').join(' ') : String(m.content ?? '')) : [];
+    const exact = items.length >= 8 ? new Set(raw) : null;
+    let normalized;
     let missed = 0;
     checks.clear();
     for (const it of items) {
-        const pieces = piecesOf(it.text);
+        const pieces = verificationPieces(it);
         if (!pieces.length) {
             checks.set(it.id, { state: 'unknown', text: '매크로만 있어서 확인할 수 없어요' });
             continue;
         }
-        const at = messages.findIndex((m) => pieces.every((x) => m.includes(x)));
-        if (at >= 0) {
+        let found = exact?.has(it.text);
+        if (!found) {
+            normalized ??= raw.map(normalizeSpacing);
+            found = normalized.some(m => pieces.every(x => m.includes(x)));
+        }
+        if (found) {
             checks.set(it.id, { state: 'ok', text: '전송 직전 메시지에서 조각 내용을 확인했어요' });
         } else {
             missed++;
@@ -972,8 +1031,9 @@ function drawChecks() {
         return;
     }
     drawLast();
+    const current = new Map(S().items.map(it => [it.id, it]));
     $('#jogak_list .jg-card').each((_, el) => {
-        const it = S().items.find((x) => x.id === el.dataset.id);
+        const it = current.get(el.dataset.id);
         $(el).children('.jg-check').remove();
         if (it) {
             $(el).children('.jg-card-head').after(checkHtml(it));
@@ -1072,12 +1132,21 @@ function autoHtml(it, order) {
 }
 
 function redrawCard(it) {
+    redrawCards([it]);
+}
+
+function redrawCards(items) {
     if (!panelOpen()) {
         dirty = true;
         return;
     }
-    const $card = $('#jogak_list .jg-card').filter((_, el) => el.dataset.id === it.id);
-    if ($card.length) $card.replaceWith($(itemHtml(it).trim()));
+    const current = new Map(items.map(it => [it.id, it]));
+    withRenderBatch(() => {
+        $('#jogak_list .jg-card').each((_, el) => {
+            const it = current.get(el.dataset.id);
+            if (it) $(el).replaceWith($(itemHtml(it).trim()));
+        });
+    });
     drawPanelTools();
 }
 
@@ -1142,7 +1211,7 @@ const placeFold = new Map();
 const placeOpen = (it) => placeFold.get(it.id) ?? (!!it.auto && (finding.has(it.id) || failed.has(it.id) || !!proposalOf(it) || !foundPlacement(it)));
 
 function bodyHtml(it) {
-    const pl = getPlacement(it.id);
+    const pl = getPlacement(it);
     const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX));
     const resolved = resolveAnchorId(order, pl);
     const whereDisabled = resolved === null || isFixed(resolved);
@@ -1235,14 +1304,30 @@ const SHOW = 8;
 const newView = () => ({ q: '', on: false, group: null, more: false, keep: null }); // group: null은 전체, ''는 분류 없음
 const view = newView();
 const cardOn = (it) => it.enabled && linkedHere(it);
-const groupNames = () => [...new Set(S().items.map((it) => it.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ko'));
+function groupNames() {
+    if (renderBatch?.groups) return renderBatch.groups;
+    const groups = [...new Set(S().items.map(it => it.group).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'ko'));
+    if (renderBatch) renderBatch.groups = groups;
+    return groups;
+}
 const searchable = (text) => String(text ?? '').normalize('NFC').toLowerCase().replace(/\s+/g, '');
+
+// 내용이 바뀐 조각만 검색용 문자열을 다시 만든다. 삭제되면 캐시도 함께 해제된다.
+const searchCache = new WeakMap();
+function matchesQuery(it, q) {
+    let entry = searchCache.get(it);
+    if (!entry || entry.name !== it.name || entry.group !== it.group || entry.text !== it.text) {
+        entry = { name: it.name, group: it.group, text: it.text, fields: [it.name, it.group, it.text].map(searchable) };
+        searchCache.set(it, entry);
+    }
+    return entry.fields.some(field => field.includes(q));
+}
 
 function matched(v) {
     const q = searchable(v.q);
     return S().items.filter((it) => it.id === v.keep || ((!v.on || cardOn(it))
         && (v.group === null || (it.group || '') === v.group)
-        && (!q || [it.name, it.group, it.text].some((x) => searchable(x).includes(q)))));
+        && (!q || matchesQuery(it, q))));
 }
 
 const toolsHtml = () => `<div class="jg-tools2" hidden>
@@ -1335,7 +1420,27 @@ function pickedGroup(value) {
 const drawPanelTools = () => drawTools(document.getElementById('jogak_panel'), view);
 
 // 보일 조각만 화면에 만든다. 이미 있는 줄은 그대로 써서, 글을 쓰던 칸도 끊기지 않는다
+function withRenderBatch(draw) {
+    const previous = renderBatch;
+    renderBatch = {};
+    try {
+        draw();
+    } finally {
+        renderBatch = previous;
+    }
+}
+
 function syncRows(list, rowSelector, items, html) {
+    withRenderBatch(() => {
+        if (!list.firstElementChild && items.length) {
+            list.innerHTML = items.map(it => html(it).trim()).join('');
+            return;
+        }
+        updateRows(list, rowSelector, items, html);
+    });
+}
+
+function updateRows(list, rowSelector, items, html) {
     const old = new Map([...list.querySelectorAll(rowSelector)].map((el) => [el.dataset.id, el]));
     let at = list.firstElementChild;
     for (const it of items) {
@@ -1582,11 +1687,12 @@ function previewHtml() {
     const order = baseOrder();
     if (!order?.length) return '';
     const built = buildList(order, items);
+    const byPrompt = new Map(items.map(it => [PREFIX + it.id, it]));
     const rows = built.order
         .map((e, i) => {
             const n = String(i + 1).padStart(2, '\u00a0');
             if (String(e.identifier).startsWith(PREFIX)) {
-                const it = S().items.find((x) => PREFIX + x.id === e.identifier);
+                const it = byPrompt.get(e.identifier);
                 const depth = it ? depthOf(built.anchors.get(it.id)) : null;
                 return `<div class="ins">${n}. ▶ ${esc(it?.name ?? '')}${depth ? ` · 깊이 ${depth.depth}` : ''}</div>`;
             }
@@ -1740,14 +1846,18 @@ function buildUI() {
         renderList();
     });
 
+    const itemOf = (el) => {
+        const id = $(el).closest('.jg-card').attr('data-id');
+        return S().items.find(it => it.id === id);
+    };
     $('#jogak_list').on('click', '.jg-put', function () {
-        const it = S().items.find((x) => x.id === $(this).closest('.jg-card').attr('data-id'));
+        const it = itemOf(this);
         if (it) pressPut(it);
     });
 
     $('#jogak_list').on('click', '.jg-chev, .jg-collapsed .jg-title', function () {
         const $card = $(this).closest('.jg-card');
-        const it = S().items.find((x) => x.id === $card.attr('data-id'));
+        const it = itemOf(this);
         if (!it) return;
         it.collapsed = !it.collapsed;
         rememberFolds();
@@ -1766,7 +1876,9 @@ function buildUI() {
         const it = S().items.find((x) => x.id === id);
         if (!it) return;
         const f = $(this).attr('data-field');
-        if (checks.delete(id)) {
+        const changedPresence = f === 'text' && !!it.text.trim() !== !!this.value.trim();
+        const checked = checks.delete(id);
+        if (checked) {
             swapHtml($card.find('.jg-put')[0], putHtml(it));
             $card.children('.jg-check').remove();
         }
@@ -1788,8 +1900,8 @@ function buildUI() {
             setPlacement(id, { where: this.value });
         } else {
             it[f] = String(this.value);
-            if (f === 'text') swapHtml($card.find('.jg-put')[0], putHtml(it));
-            if (it.auto && (f === 'text' || f === 'wish')) {
+            if (changedPresence) swapHtml($card.find('.jg-put')[0], putHtml(it));
+            if (it.auto && (f === 'text' || f === 'wish') && $card.find('.jg-spot').length) {
                 const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX));
                 const spot = spotHtml(it, order);
                 if ($card.data('spot') !== spot) { // 안내가 그대로면 다시 그리지 않는다
@@ -1809,13 +1921,14 @@ function buildUI() {
             if (it.auto && proposalOf(it)) trial = { id: it.id, pl: proposalOf(it) };
             $card.find('.jg-nearby').replaceWith(nearbyHtml(it, trial ? '적용하면 이 자리에 들어가요' : ''));
             trial = null;
-        drawLinkBar();
         }
-        setText($card.find('.jg-place-set>summary b')[0], placeText(it) || '정하기');
+        const moved = f === 'anchor' || f === 'where' || f === 'depth';
+        if (moved) setText($card.find('.jg-place-set>summary b')[0], placeText(it) || '정하기');
         if (f === 'name') setText($card.find('.jg-nearby .me b')[0], it.name || '이름 없음');
         saveSoon();
-        refreshPreview();
-        drawMenu();
+        if (changedPresence) drawLinkBar();
+        if (changedPresence || moved || f === 'name') refreshPreview();
+        if (checked || changedPresence) drawMenu();
     });
 
     // 목록을 누르거나 키보드로 들어오면 열리기 전에 모든 항목을 채운다
@@ -1823,8 +1936,8 @@ function buildUI() {
         if (this.dataset.full) return;
         this.dataset.full = '1';
         const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX));
-        const it = S().items.find((x) => x.id === this.closest('.jg-card').dataset.id);
-        if (it && order.length) this.innerHTML = anchorOptionsHtml(order, resolveAnchorId(order, getPlacement(it.id)), true);
+        const it = itemOf(this);
+        if (it && order.length) this.innerHTML = anchorOptionsHtml(order, resolveAnchorId(order, getPlacement(it)), true);
     });
 
     $('#jogak_list').on('click', '[data-step]', function () {
@@ -1834,12 +1947,11 @@ function buildUI() {
     // 숫자를 지우고 나가면 원래 깊이로 되돌린다
     $('#jogak_list').on('focusout', '[data-field="depth"]', function () {
         const it = itemOf(this);
-        const pl = it && ((it.auto && (proposalOf(it) || foundPlacement(it))) || getPlacement(it.id));
+        const pl = it && ((it.auto && (proposalOf(it) || foundPlacement(it))) || getPlacement(it));
         const now = pl ? ownDepth(pl.anchor) : null;
         if (now !== null && String(now) !== this.value) this.value = now;
     });
 
-    const itemOf = (el) => S().items.find((x) => x.id === $(el).closest('.jg-card').attr('data-id'));
     $('#jogak_linkbar').on('click', '[data-linkall]', function () { linkAll(!!this.dataset.linkall); });
     $('#jogak_list').on('click', '[data-link]', function () {
         const it = itemOf(this);
@@ -1867,7 +1979,7 @@ function buildUI() {
         placeFold.set(this.closest('.jg-card').dataset.id, !this.parentElement.open);
     });
     $('#jogak_list').on('click', '[data-auto]', function () {
-        const it = S().items.find((x) => x.id === $(this).closest('.jg-card').attr('data-id'));
+        const it = itemOf(this);
         if (!it) return;
         it.auto = !!this.dataset.auto;
         checks.delete(it.id);
@@ -1929,7 +2041,7 @@ function buildUI() {
     });
 
     $('#jogak_list').on('click', '.jg-find', function () {
-        const it = S().items.find((x) => x.id === $(this).closest('.jg-card').attr('data-id'));
+        const it = itemOf(this);
         if (!it) return;
         if (!it.text.trim()) {
             window.alert('조각프롬 내용을 먼저 적어 주세요.');
@@ -1963,7 +2075,7 @@ function buildUI() {
             index = presets.findIndex((preset) => preset.name === name);
             if (index >= 0 && !confirm(`“${name}” 위치를 덮어쓸까요?`)) return;
             if (index < 0) index = presets.length;
-            const placement = getPlacement(it.id);
+            const placement = getPlacement(it);
             const order = baseOrder();
             if (!order?.length || resolveAnchorId(order, placement) === null) {
                 window.alert('현재 위치의 기준 항목을 확인한 뒤 저장해 주세요.');
@@ -2030,7 +2142,8 @@ function setEnabled(it, enabled) {
         $card.toggleClass('off', !enabled || !linkedHere(it)).find('.jg-put').replaceWith(putHtml(it));
         $card.children('.jg-check, .jg-tag').remove();
         $card.children('.jg-card-head').after(checkHtml(it) + linkTag(it));
-        $card.find('.jg-nearby').replaceWith(nearbyHtml(it));
+        const nearby = $card.find('.jg-nearby');
+        if (nearby.length) nearby.replaceWith(nearbyHtml(it));
         drawLinkBar();
         drawPanelTools();
     } else dirty = true;
@@ -2040,8 +2153,14 @@ function setEnabled(it, enabled) {
 }
 
 function drawMenu() {
-    const on = activeItems().length;
-    const missed = missedItems().length;
+    let on = 0, missed = 0;
+    if (!S().off) {
+        for (const it of S().items) {
+            if (!it.enabled || !it.text.trim() || !linkedHere(it)) continue;
+            on++;
+            if (checks.get(it.id)?.state === 'miss') missed++;
+        }
+    }
     setText(document.querySelector('#jogak_menu span'), S().off ? '조각 프롬 퍼즐 (전체 꺼짐)' : `조각 프롬 퍼즐 (${missed ? `${on}개 중 ${missed}개 빠짐` : `${on}개 켜짐`})`);
     $('#jogak_all_off').toggle(!!S().off);
     if (review.state !== 'busy') drawReview();
@@ -2143,17 +2262,22 @@ function openQuick() {
         }
     });
     dialog.addEventListener('input', (e) => {
-        const it = S().items.find((x) => x.id === e.target.closest('.jgq-item')?.dataset.id);
+        const id = e.target.closest('.jgq-item')?.dataset.id;
+        const it = S().items.find(x => x.id === id);
         if (!it || !e.target.dataset.q) return;
-        checks.delete(it.id);
-        it[e.target.dataset.q] = e.target.value;
-        swapHtml(e.target.closest('.jgq-item').querySelector('.jg-put'), putHtml(it));
-        const label = e.target.closest('.jgq-item').querySelector('.jgq-open span');
-        setText(label.querySelector('b'), it.name || '이름 없음');
-        const hint = $('<small>').html(sub(it))[0];
-        if (label.querySelector('small').innerHTML !== hint.innerHTML) label.querySelector('small').replaceWith(hint);
+        const field = e.target.dataset.q;
+        const update = checks.delete(it.id) || (field === 'text' && !!it.text.trim() !== !!e.target.value.trim());
+        it[field] = e.target.value;
         saveSoon();
-        drawMenu();
+        if (field === 'name' || update) {
+            const row = e.target.closest('.jgq-item');
+            if (field === 'name') setText(row.querySelector('.jgq-open b'), it.name || '이름 없음');
+            if (update) {
+                swapHtml(row.querySelector('.jg-put'), putHtml(it));
+                row.querySelector('.jgq-open small').innerHTML = sub(it);
+                drawMenu();
+            }
+        }
     });
     makeSortable(dialog.querySelector('.jgq-list'), '.jgq-item', () => {
         edited = true;
@@ -2175,7 +2299,8 @@ function openQuick() {
     });
     dialog.addEventListener('change', (e) => {
         if (e.target.matches('.jg-group-pick')) {
-            const it = S().items.find((x) => x.id === e.target.closest('.jgq-item').dataset.id);
+            const id = e.target.closest('.jgq-item').dataset.id;
+            const it = S().items.find(x => x.id === id);
             const name = pickedGroup(e.target.value);
             if (it && name !== null) {
                 setGroup(it, name);
@@ -2200,8 +2325,6 @@ function openQuick() {
             redraw();
             renderList();
             saveSettingsDebounced();
-            refreshPreview();
-            drawMenu();
             return;
         }
     });
@@ -2324,10 +2447,8 @@ let lastPull = 0;
 let pushTimer;
 
 function redrawAll() {
-    if (panelOpen()) renderList(); else dirty = true;
+    renderList(); // 닫힌 패널은 renderList에서 다음 열기까지 미룬다
     redrawQuick?.();
-    refreshPreview();
-    drawMenu();
 }
 
 async function readRemote() {
@@ -2359,14 +2480,15 @@ function acceptRemote(remote) {
     if (rev !== revision) lastWrite = undefined;
     revision = S().syncRev = rev;
     syncedSnap = incoming;
-    if (incoming === local || incoming === base) return;
+    if (incoming === local || incoming === base) return local;
     const merged = local === base ? JSON.parse(incoming)
         : mergeSync(JSON.parse(base), JSON.parse(local), JSON.parse(incoming));
     if (merged.conflicts) {
         const extra = merged.copies ? ` 본문이 겹친 ${merged.copies}개는 꺼진 사본도 남겼어요.` : '';
         toastr.warning(`조각 ${merged.conflicts}개에서 수정이 겹쳐 이 기기의 값이나 삭제 전 수정본을 유지했어요.${extra}`, '🧩 조각 프롬 퍼즐');
     }
-    if (snapshot(merged) === local) return;
+    const result = local === base ? incoming : snapshot(merged);
+    if (result === local) return local;
     const folded = new Map(S().items.map((it) => [it.id, it.collapsed]));
     S().items = merged.items.map((it) => ({ ...it, collapsed: folded.get(it.id) ?? true }));
     S().placements = merged.placements;
@@ -2376,6 +2498,7 @@ function acceptRemote(remote) {
     saveSettingsDebounced();
     redrawAll();
     toastr.info('다른 기기에서 바꾼 조각을 불러왔어요.', '🧩 조각 프롬 퍼즐');
+    return result;
 }
 
 function pushSoon() {
@@ -2386,7 +2509,8 @@ function pushSoon() {
 async function upload(snap) {
     const parent = revision ?? 'missing';
     const rev = newItem().id;
-    const text = JSON.stringify({ ...JSON.parse(snap), at: Date.now(), rev, parent });
+    // 이미 직렬화한 조각 본문을 파싱하고 다시 쓰지 않는다.
+    const text = withMetadata(snap, { at: Date.now(), rev, parent });
     const b64 = await new Promise((ok, no) => {
         const fr = new FileReader();
         fr.onload = () => ok(String(fr.result).split(',')[1]);
@@ -2407,11 +2531,12 @@ function syncRemote(write) {
     syncQueue = syncQueue.then(async () => {
         if (write && snapshot(S()) === syncedSnap) return;
         const remote = await readRemote();
-        if (remote) acceptRemote(remote);
-        const snap = snapshot(S());
+        const snap = remote ? acceptRemote(remote) : snapshot(S());
         if (snap === syncedSnap && (remote || !S().items.length)) return;
-        if (write || !remote) await upload(snap);
-        if (snapshot(S()) !== syncedSnap) pushSoon();
+        if (write || !remote) {
+            await upload(snap);
+            if (snapshot(S()) !== syncedSnap) pushSoon(); // 전송 중 추가 편집
+        } else pushSoon();
     }).catch((error) => console.warn('[조각프롬] 다음 동기화 때 다시 시도합니다.', error));
     return syncQueue;
 }
@@ -2541,6 +2666,12 @@ jQuery(() => {
     // 프리셋을 그대로 두고 모델·연결만 전환해도 이전 요청의 확인 표시는 무효다.
     // 이미 조립 중인 요청에서 조각을 일찍 빼지 않도록 검증 상태만 초기화한다.
     let connectionTimer;
+    const scheduleRedraw = () => {
+        clearTimeout(connectionTimer);
+        connectionTimer = setTimeout(() => {
+            if (!switchingPreset) redrawAll();
+        }, 0);
+    };
     const connectionChanged = () => {
         waiting = false;
         sends = 0;
@@ -2548,10 +2679,7 @@ jQuery(() => {
         lastCheck = '';
         if (missToast) toastr.clear(missToast);
         missToast = undefined;
-        clearTimeout(connectionTimer);
-        connectionTimer = setTimeout(() => {
-            if (!switchingPreset) redrawAll();
-        }, 0);
+        scheduleRedraw();
     };
     on(event_types.MAIN_API_CHANGED, connectionChanged);
     on(event_types.CHATCOMPLETION_SOURCE_CHANGED, connectionChanged);
@@ -2582,8 +2710,8 @@ jQuery(() => {
         failed.clear();
         checks.clear();
         lastCheck = '';
-        setTimeout(redrawAll, 0);
+        scheduleRedraw();
         findForNewPreset();
     });
-    on(event_types.CHAT_CHANGED, () => setTimeout(renderList, 0));
+    on(event_types.CHAT_CHANGED, scheduleRedraw);
 });

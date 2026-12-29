@@ -15,6 +15,10 @@ const START = '__start__';
 const END = '__end__';
 const DEPTH = '__depth__:'; // 뒤에 숫자가 붙는다. 옆 토글과 상관없이 채팅 속 그 깊이에 넣는다
 let injectedOrder;
+let injectedPrompts;
+let presetEpoch = 0;
+let switchingPreset = 0;
+const promptList = () => openai.promptManager?.serviceSettings?.prompts ?? oai_settings.prompts;
 
 /* ---------- 유틸 ---------- */
 
@@ -67,11 +71,14 @@ function currentPreset() {
 
 // 토글이 수백 개면 이름을 찾을 때마다 처음부터 뒤지는 게 느리다. 한 번 그리는 동안만 표로 만들어 쓴다
 let promptMap = null;
+let mappedPrompts;
 function promptOf(identifier) {
-    if (!promptMap) {
+    const list = promptList();
+    if (!promptMap || mappedPrompts !== list) {
+        mappedPrompts = list;
         promptMap = new Map();
-        for (const p of oai_settings.prompts || []) if (!promptMap.has(p.identifier)) promptMap.set(p.identifier, p);
-        queueMicrotask(() => { promptMap = null; });
+        for (const p of list || []) if (!promptMap.has(p.identifier)) promptMap.set(p.identifier, p);
+        queueMicrotask(() => { promptMap = mappedPrompts = null; });
     }
     return promptMap.get(identifier);
 }
@@ -111,6 +118,21 @@ function newItem() {
 }
 
 /* ---------- 백업 ---------- */
+
+// 실리 설정 자체도 다른 기기에서 저장하므로, 새로고침 후에는 이 브라우저의 접힘 상태를 우선한다.
+const FOLD_KEY = 'jogak_prom_folds';
+function rememberFolds() {
+    try {
+        localStorage.setItem(FOLD_KEY, JSON.stringify(S().items.map(it => [it.id, !!it.collapsed])));
+    } catch { /* 저장소를 사용할 수 없으면 메모리에만 둔다 */ }
+}
+
+function restoreFolds() {
+    try {
+        const folds = new Map(JSON.parse(localStorage.getItem(FOLD_KEY)));
+        for (const it of S().items) if (folds.has(it.id)) it.collapsed = folds.get(it.id);
+    } catch { /* 이전 설정 그대로 사용 */ }
+}
 
 const COPY_KEY = 'jogak_prom_copy';
 const packed = () => ({ type: 'jogak-prom', saved: new Date().toISOString(), items: S().items, placements: S().placements });
@@ -290,6 +312,7 @@ function linkPreset(it, name) {
 }
 
 function afterLink(it) {
+    checks.delete(it.id);
     saveSoon();
     redrawCard(it);
     drawLinkBar();
@@ -375,18 +398,14 @@ function buildList(list, items) {
 /* ---------- 주입 / 제거 (메모리 상에서만, 프롬프트 파일은 건드리지 않음) ---------- */
 
 function strip() {
-    const arr = oai_settings.prompts;
-    if (Array.isArray(arr)) {
+    // 프리셋 전환으로 배열이 교체돼도 실제로 주입했던 배열에서 지운다.
+    for (const arr of new Set([injectedPrompts, injectedOrder, promptList()])) {
+        if (!Array.isArray(arr)) continue;
         for (let i = arr.length - 1; i >= 0; i--) {
-            if (String(arr[i].identifier).startsWith(PREFIX)) arr.splice(i, 1);
+            if (String(arr[i]?.identifier).startsWith(PREFIX)) arr.splice(i, 1);
         }
     }
-    if (injectedOrder) {
-        for (let i = injectedOrder.length - 1; i >= 0; i--) {
-            if (String(injectedOrder[i].identifier).startsWith(PREFIX)) injectedOrder.splice(i, 1);
-        }
-        injectedOrder = undefined;
-    }
+    injectedOrder = injectedPrompts = undefined;
 }
 
 // 넣고 빼는 사이에 실리 설정이 저장되면 조각이 settings.json에 남는다. 켤 때 모든 프롬프트 순서에서 치운다
@@ -401,8 +420,8 @@ function cleanLeftovers() {
             }
         }
     };
-    drop(oai_settings.prompts);
-    const orders = oai_settings.prompt_order;
+    drop(promptList());
+    const orders = openai.promptManager?.serviceSettings?.prompt_order ?? oai_settings.prompt_order;
     for (const entry of Array.isArray(orders) ? orders : Object.values(orders || {})) {
         drop(Array.isArray(entry) ? entry : entry?.order);
     }
@@ -436,13 +455,15 @@ function inject() {
     strip();
     const items = activeItems();
     const order = baseOrder();
-    if (!items.length || !order?.length || !Array.isArray(oai_settings.prompts)) return;
+    const prompts = promptList();
+    if (!items.length || !order?.length || !Array.isArray(prompts)) return;
+    injectedPrompts = prompts;
     const built = buildList(order, items);
 
     for (const it of built.inserted) {
         // 기준 항목이 채팅 중간(깊이)에 들어가는 프롬프트면 같은 깊이로 따라간다
         const depth = depthOf(built.anchors.get(it.id));
-        oai_settings.prompts.push({
+        prompts.push({
             identifier: PREFIX + it.id,
             name: it.name || '조각프롬',
             role: it.role || 'system',
@@ -509,7 +530,7 @@ function profileLabel(p) {
 const wrap = (html) => html.split('\n').map((l) => l.split('¦').map((x) => `<span class="jg-ph">${x}</span>`).join(' ')).join('<br>');
 
 const HELP = [
-    ['조각 넣기', '조각 프롬 추가를 누르고¦이름과 내용을 적으면 켜져요.\n버튼을 누를 때마다¦적용됨과 미적용이 바뀌어요.'],
+    ['조각 넣기', '조각 프롬 추가를 누르고¦이름과 내용을 적으면 켜져요.\n버튼을 누를 때마다¦켜짐과 미적용이 바뀌어요.¦전송을 확인하면 적용됨으로 표시돼요.'],
     ['명당 찾기', '조각을 펼쳐서¦AI가 자리 찾기를 고르고 찾아요.\n마음에 들면¦이 자리에 적용하기를 눌러요.\n깊이도¦알아서 정해 줘요.'],
     ['어떤 AI가 좋아요?', '자리 찾기는¦가벼운 모델이면 충분해요.\n겹침 검사는¦똑똑한 모델이 더 꼼꼼해요.\n둘을 따로 고를 수 있어요.'],
     ['프롬프트를 바꾸면', '적용된 조각은¦알아서 따라 들어가요.\n명당을 찾아 본 조각은¦새 프롬프트의 명당도 찾아가요.\n자리는¦프롬프트마다 따로 기억해요.'],
@@ -556,7 +577,7 @@ function promptRows(order) {
 let tokenMemo = {};
 function presetTokens() {
     const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX));
-    const sizes = new Map((oai_settings.prompts || []).map((x) => [x.identifier, x.content?.length ?? 0]));
+    const sizes = new Map((promptList() || []).map((x) => [x.identifier, x.content?.length ?? 0]));
     const key = `${currentPreset()}|${order.map((e) => (e.enabled === false ? '-' : sizes.get(e.identifier))).join()}`;
     if (tokenMemo.key !== key) {
         const text = `${promptRows(order).join('\n')}\n${presetContents(order)}`;
@@ -618,6 +639,7 @@ async function findPlaces(items, direct = false) {
     const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX)).map((e) => ({ ...e }));
     if (!items.length || !order.length) return;
     const preset = currentPreset();
+    const epoch = presetEpoch;
     const by = finderLabel();
     const signs = items.map(signOf);
     const names = order.map((e) => promptName(e.identifier));
@@ -633,7 +655,10 @@ async function findPlaces(items, direct = false) {
     }
     try {
         const list = parseFinder(await askFinder(maskMacros(`PROMPT LIST\n${rows.join('\n')}${contents ? `\n\nPROMPT CONTENTS\n${contents}` : ''}\n\nSNIPPETS\n${snippets.join('\n')}`)));
-        items.forEach((it, i) => {
+        if (epoch !== presetEpoch) return;
+        items.forEach((original, i) => {
+            const it = S().items.find(item => item.id === original.id);
+            if (!it || signOf(it) !== signs[i]) return;
             const hit = list.find((x) => Number(x.snippet) === i + 1);
             const index = Number(hit?.index) - 1;
             const depth = hit?.index == null && hit?.depth != null && /^\d{1,2}$/.test(String(hit.depth)) ? Number(hit.depth) : null;
@@ -657,12 +682,14 @@ async function findPlaces(items, direct = false) {
         });
         saveSettingsDebounced();
     } catch (error) {
+        if (epoch !== presetEpoch) return;
         console.warn('[조각프롬] 자리 찾기 실패', error);
         for (const it of items) failed.set(it.id, errorText(error));
     }
     for (const it of items) {
         finding.delete(it.id);
-        redrawCard(it);
+        const current = S().items.find(item => item.id === it.id);
+        if (current) redrawCard(current);
     }
     refreshPreview();
 }
@@ -679,10 +706,13 @@ function findForNewPreset() {
             && !proposalOf(it)
             && (!foundPlacement(it) || resolveAnchorId(order, foundPlacement(it)) === null));
         const preset = currentPreset();
+        const epoch = presetEpoch;
         findPlaces(items, true).then(() => {
-            const ready = items.filter((it) => !failed.has(it.id) && it.autoPlacements?.[preset]).length;
+            if (epoch !== presetEpoch || preset !== currentPreset()) return;
+            const ready = items.filter(({ id }) => !failed.has(id)
+                && S().items.find(it => it.id === id)?.autoPlacements?.[preset]).length;
             const missed = items.filter((it) => failed.has(it.id)).length;
-            if (ready) toastr.success(`조각 ${ready}개가 “${preset}”의 명당✨으로 들어갔어요.`, '🧩 조각 프롬 퍼즐', { escapeHtml: true });
+            if (ready) toastr.success(`“${preset}”에서 조각 ${ready}개의 자리를 찾았어요.`, '🧩 조각 프롬 퍼즐', { escapeHtml: true });
             if (missed) toastr.warning(`조각 ${missed}개는 명당을 못 찾아서 정해 둔 자리나 맨 끝에 들어가요.`, '🧩 조각 프롬 퍼즐');
             drawMenu();
         });
@@ -903,8 +933,9 @@ const missedItems = () => activeItems().filter((it) => checks.get(it.id)?.state 
 
 function finishCheck(total, missed) {
     const time = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+    const unknown = [...checks.values()].filter((c) => c.state === 'unknown').length;
     lastCheck = total
-        ? `<i class="fa-solid ${missed ? 'fa-triangle-exclamation' : 'fa-circle-check'}"></i> <span class="jg-ph">방금 받은 답변(${time})에</span> ${missed ? `${total}개 중 ${missed}개가 못 들어갔어요` : `${total}개 모두 잘 들어갔어요`}`
+        ? `<i class="fa-solid ${missed ? 'fa-triangle-exclamation' : 'fa-circle-check'}"></i> <span class="jg-ph">방금 받은 답변(${time})에</span> ${missed ? `${total}개 중 ${missed}개가 못 들어갔어요` : unknown ? `${total}개 중 ${unknown}개는 확인할 수 없어요` : `${total}개 모두 잘 들어갔어요`}`
         : '';
     // 빠진 조각이 있을 때만, 어떤 조각인지 이름까지 알린다
     if (missToast) toastr.clear(missToast);
@@ -916,6 +947,7 @@ function finishCheck(total, missed) {
     }
     drawMenu();
     drawChecks();
+    redrawQuick?.();
 }
 
 function checkHtml(it) {
@@ -937,7 +969,10 @@ function drawChecks() {
     $('#jogak_list .jg-card').each((_, el) => {
         const it = S().items.find((x) => x.id === el.dataset.id);
         $(el).children('.jg-check').remove();
-        if (it) $(el).children('.jg-card-head').after(checkHtml(it));
+        if (it) {
+            $(el).children('.jg-card-head').after(checkHtml(it));
+            $(el).find('.jg-put').replaceWith(putHtml(it));
+        }
     });
     applyView(); // 못 들어간 조각은 접힌 곳에 숨지 않게
 }
@@ -993,7 +1028,8 @@ function spotHtml(it, order) {
         ? ownDepth(id) !== null ? `<b class="jg-place">채팅 속 깊이 ${ownDepth(id)}</b>` : `<b>${esc(promptName(id))}</b> 바로 ${found.where === 'before' ? '위' : '아래'}${depthOf(id) ? ` · 깊이 ${depthOf(id).depth}` : ''}`
         : '';
     if (failed.has(it.id)) return box('fa-triangle-exclamation', '자리를 찾지 못했어요', `${esc(failed.get(it.id))}<br>${now ? `그동안은 ${now}에 들어가요` : wrap('그동안은 정해 둔 자리나¦맨 끝에 들어가요')}`);
-    if (now) return (ownDepth(id) === null ? '' : `<div class="jg-spot-depth">${depthField(ownDepth(id))}</div>`) + box(it.enabled ? 'fa-circle-check' : 'fa-location-dot', it.enabled ? `적용됨 · ${now}` : `정해 둔 자리: ${now}`, `${esc(found.reason)}${found.sign && found.sign !== signOf(it) ? '<br><b>찾은 뒤에 내용이 바뀌었어요.<br>다시 찾아 주세요.</b>' : ''}`, modelPill(found.by)) + (it.enabled
+    const active = it.enabled && linkedHere(it) && !S().off && !!it.text.trim();
+    if (now) return (ownDepth(id) === null ? '' : `<div class="jg-spot-depth">${depthField(ownDepth(id))}</div>`) + box(active ? 'fa-circle-check' : 'fa-location-dot', active ? `켜짐 · ${now}` : `정해 둔 자리: ${now}`, `${esc(found.reason)}${found.sign && found.sign !== signOf(it) ? '<br><b>찾은 뒤에 내용이 바뀌었어요.<br>다시 찾아 주세요.</b>' : ''}`, modelPill(found.by)) + (it.enabled && linkedHere(it)
         ? '<button type="button" class="jg-btn jg-on jg-off">적용 끄기</button>'
         : '<button type="button" class="jg-btn jg-on"><i class="fa-solid fa-check"></i> 이 자리에 적용하기</button>');
     return box('fa-location-dot', wrap('아직 이 프롬프트에서¦자리를 안 찾았어요'), wrap('찾은 다음 적용하기를 눌러야¦그 자리로 들어가요.\n그 전에는 정해 둔 자리나¦맨 끝에 들어가요.'));
@@ -1041,9 +1077,12 @@ function redrawCard(it) {
 
 // 접어도 보이는 알약 버튼
 function putHtml(it) {
-    if (it.enabled && !linkedHere(it)) return '<button type="button" class="jg-put" title="지금 프롬프트에도 넣어요"><i class="fa-solid fa-link"></i>연결하기</button>';
+    if (!linkedHere(it)) return '<button type="button" class="jg-put" title="지금 프롬프트에도 넣어요"><i class="fa-solid fa-link"></i>연결하기</button>';
     if (it.enabled && !it.text.trim()) return '<button type="button" class="jg-put empty" aria-pressed="true" title="내용을 적으면 들어가요">내용 없음</button>';
-    return `<button type="button" class="jg-put ${it.enabled ? 'on' : ''}" aria-pressed="${!!it.enabled}">${it.enabled ? '<i class="fa-solid fa-check"></i>적용됨' : '미적용'}</button>`;
+    const state = checks.get(it.id)?.state;
+    const status = S().off ? '전체 꺼짐' : switchingPreset || !baseOrder()?.length ? '대기 중'
+        : state === 'ok' ? '<i class="fa-solid fa-check"></i>적용됨' : state === 'miss' ? '누락됨' : '켜짐';
+    return `<button type="button" class="jg-put ${it.enabled ? 'on' : ''}" aria-pressed="${!!it.enabled}">${it.enabled ? status : '미적용'}</button>`;
 }
 
 // 켠 조각을 지금 프롬프트에 한꺼번에 연결해 저장한다
@@ -1055,7 +1094,7 @@ function drawLinkBar() {
     const free = live.filter((it) => !it.presets).length;
     $('#jogak_linkbar').toggle(live.length > 0).html(saved
         ? `<span><i class="fa-solid fa-link"></i> 이 프롬프트에 ${live.length}개 연결됨</span><button type="button" class="jg-btn" data-linkall="">연결 풀기</button>`
-        : `<button type="button" class="jg-btn" data-linkall="1"><i class="fa-solid fa-link"></i> 적용된 조각 ${free}개를 이 프롬프트에 연결 저장</button>`);
+        : `<button type="button" class="jg-btn" data-linkall="1"><i class="fa-solid fa-link"></i> 켜 둔 조각 ${free}개를 이 프롬프트에 연결 저장</button>`);
 }
 
 function linkAll(on) {
@@ -1164,7 +1203,7 @@ function bodyHtml(it) {
 
 function itemHtml(it) {
     return `
-    <div class="jg-card ${it.collapsed ? 'jg-collapsed' : ''} ${it.enabled && linkedHere(it) ? '' : 'off'}" data-id="${it.id}">
+    <div class="jg-card ${it.collapsed ? 'jg-collapsed' : ''} ${it.enabled && linkedHere(it) ? '' : 'off'}" data-id="${esc(it.id)}">
         <div class="jg-card-head">
             ${gripHtml(it)}
             <div class="jg-chev" role="button" title="접기/펼치기" aria-label="접기/펼치기"><i class="fa-solid fa-chevron-down"></i></div>
@@ -1201,7 +1240,7 @@ function matched(v) {
 }
 
 const toolsHtml = () => `<div class="jg-tools2" hidden>
-    <div class="jg-find-row"><label class="jg-search"><i class="fa-solid fa-magnifying-glass"></i><input type="search" class="text_pole" placeholder="이름, 내용 검색" aria-label="조각 검색" enterkeyhint="search" autocomplete="off"></label><button type="button" class="jg-only" data-only>적용됨 <small></small></button></div>
+    <div class="jg-find-row"><label class="jg-search"><i class="fa-solid fa-magnifying-glass"></i><input type="search" class="text_pole" placeholder="이름, 내용 검색" aria-label="조각 검색" enterkeyhint="search" autocomplete="off"></label><button type="button" class="jg-only" data-only>켜짐 <small></small></button></div>
     <div class="jg-groups"></div>
 </div>`;
 
@@ -1674,7 +1713,7 @@ function buildUI() {
     applyMode();
     on(event_types.SETTINGS_UPDATED, applyMode);
     on(event_types.SETTINGS_UPDATED, keepCopySoon);
-    on(event_types.SETTINGS_UPDATED, () => { markSynced(); pushSoon(); }); // 저장이 끝났으면 서버와 같다. 조각이 바뀌었으면 작은 파일에도 쓴다
+    on(event_types.SETTINGS_UPDATED, pushSoon);
     setTimeout(syncAtStart, 6000);
     keepCopy();
     $('.jg-more').on('click', 'button', function () {
@@ -1690,6 +1729,7 @@ function buildUI() {
     $('#jogak_fold').on('click', () => {
         const close = !S().items.every((it) => it.collapsed);
         for (const it of S().items) it.collapsed = close;
+        rememberFolds();
         saveSettingsDebounced();
         renderList();
     });
@@ -1704,6 +1744,7 @@ function buildUI() {
         const it = S().items.find((x) => x.id === $card.attr('data-id'));
         if (!it) return;
         it.collapsed = !it.collapsed;
+        rememberFolds();
         $card.toggleClass('jg-collapsed', it.collapsed);
         if (it.collapsed) $card.children('.jg-card-body').remove();
         else $card.append(bodyHtml(it));
@@ -1719,6 +1760,10 @@ function buildUI() {
         const it = S().items.find((x) => x.id === id);
         if (!it) return;
         const f = $(this).attr('data-field');
+        if (checks.delete(id)) {
+            swapHtml($card.find('.jg-put')[0], putHtml(it));
+            $card.children('.jg-check').remove();
+        }
 
         if (f === 'anchor') {
             setPlacement(id, {
@@ -1819,6 +1864,7 @@ function buildUI() {
         const it = S().items.find((x) => x.id === $(this).closest('.jg-card').attr('data-id'));
         if (!it) return;
         it.auto = !!this.dataset.auto;
+        checks.delete(it.id);
         saveSettingsDebounced();
         redrawCard(it);
         refreshPreview();
@@ -1929,6 +1975,7 @@ function buildUI() {
                     return;
                 }
                 setPlacement(it.id, preset.placement);
+                checks.delete(it.id);
             } else {
                 if (!confirm(`“${preset.name}” 위치를 삭제할까요?`)) return;
                 presets.splice(index, 1);
@@ -1960,12 +2007,13 @@ function applyMode() {
 }
 
 function pressPut(it) {
-    if (it.enabled && !linkedHere(it)) linkPreset(it, currentPreset());
+    if (!linkedHere(it)) turnOn(it);
     else setEnabled(it, !it.enabled);
     if (it.enabled) findForNewPreset(); // 이 프롬프트에서 처음 켜거나 연결했으면 명당을 찾는다
 }
 
 function setEnabled(it, enabled) {
+    checks.delete(it.id);
     it.enabled = enabled;
     saveSoon();
     if (it.auto && !it.collapsed) { // 자리 안내의 적용됨 표시도 같이 바뀐다
@@ -1988,11 +2036,12 @@ function setEnabled(it, enabled) {
 function drawMenu() {
     const on = activeItems().length;
     const missed = missedItems().length;
-    setText(document.querySelector('#jogak_menu span'), S().off ? '조각 프롬 퍼즐 (전체 꺼짐)' : `조각 프롬 퍼즐 (${missed ? `${on}개 중 ${missed}개 빠짐` : `${on}개 적용됨`})`);
+    setText(document.querySelector('#jogak_menu span'), S().off ? '조각 프롬 퍼즐 (전체 꺼짐)' : `조각 프롬 퍼즐 (${missed ? `${on}개 중 ${missed}개 빠짐` : `${on}개 켜짐`})`);
     $('#jogak_all_off').toggle(!!S().off);
     if (review.state !== 'busy') drawReview();
 }
 
+let redrawQuick;
 function openQuick() {
     document.getElementById('jogak_quick')?.remove();
     const sw = (attr, checked) =>
@@ -2046,6 +2095,7 @@ function openQuick() {
         filter();
     };
 
+    redrawQuick = redraw;
     // 창을 만져도 뒤의 실리 패널이 닫히지 않게 한다
     for (const type of ['mousedown', 'touchstart', 'pointerdown', 'click', 'keydown']) {
         dialog.addEventListener(type, (e) => e.stopPropagation(), { passive: true });
@@ -2089,6 +2139,7 @@ function openQuick() {
     dialog.addEventListener('input', (e) => {
         const it = S().items.find((x) => x.id === e.target.closest('.jgq-item')?.dataset.id);
         if (!it || !e.target.dataset.q) return;
+        checks.delete(it.id);
         it[e.target.dataset.q] = e.target.value;
         swapHtml(e.target.closest('.jgq-item').querySelector('.jg-put'), putHtml(it));
         const label = e.target.closest('.jgq-item').querySelector('.jgq-open span');
@@ -2111,6 +2162,7 @@ function openQuick() {
     filter();
     dialog.addEventListener('input', () => { edited = true; });
     dialog.addEventListener('close', () => {
+        if (redrawQuick === redraw) redrawQuick = undefined;
         dialog.remove();
         saveNow();
         if (edited) renderList();
@@ -2137,6 +2189,10 @@ function openQuick() {
         if (e.target.matches('[data-all]')) {
             S().off = !e.target.checked;
             dialog.querySelector('.jgq-list').classList.toggle('off', S().off);
+            checks.clear();
+            lastCheck = '';
+            redraw();
+            renderList();
             saveSettingsDebounced();
             refreshPreview();
             drawMenu();
@@ -2169,97 +2225,204 @@ function buildMenu() {
 // 그래서 조각만 담은 작은 파일(user/files)을 따로 두고, 저장할 때 같이 쓰고 화면으로 돌아올 때 그것만 읽는다.
 // 이 기기에서 바꾼 게 없으면 그 파일 것으로 바꾸고, 둘 다 바뀌었으면 합친다. 접힘 상태는 기기마다 따로 둔다.
 const SYNC_FILE = 'jogak-prom-sync.txt';
-const clean = (items) => (Array.isArray(items) ? items.map(({ collapsed, ...rest }) => rest) : null);
-const snapshot = (o) => JSON.stringify([clean(o?.items), o?.placements ?? null]);
-let syncedSnap = ''; // 서버와 같다고 아는 마지막 상태
-let pushedSnap = ''; // 파일에 마지막으로 쓴 상태
-let pulling = false;
+const snapshot = ({ items, placements }) => JSON.stringify({
+    items: items.map(({ collapsed, ...rest }) => rest),
+    placements: placements ?? {},
+});
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const record = (x) => x && typeof x === 'object' && !Array.isArray(x);
+
+// 조각과 그 조각의 프리셋별 위치를 묶어야 위치만 바꿨을 때도 수정으로 인식한다.
+function byId({ items, placements }) {
+    const map = new Map(items.map((it) => [it.id, { ...it, places: Object.create(null) }]));
+    for (const [name, group] of Object.entries(placements)) {
+        for (const [id, pl] of Object.entries(group)) {
+            if (map.has(id)) map.get(id).places[name] = pl;
+        }
+    }
+    return map;
+}
+
+// 마지막으로 함께 본 파일을 기준으로 한쪽만 바꾼 값은 그쪽 것을 쓴다.
+// 같은 필드가 충돌하면 이 기기 값을 쓰고, 본문 충돌은 상대편 원본도 꺼진 사본으로 보관한다.
+function mergeSync(base, local, remote) {
+    const before = byId(base);
+    const mine = byId(local);
+    const theirs = byId(remote);
+    const conflicts = new Set();
+    const copies = [];
+    const items = [];
+    const placements = Object.create(null);
+    const add = ({ places, ...item }) => {
+        items.push(item);
+        for (const [name, pl] of Object.entries(places)) (placements[name] ??= Object.create(null))[item.id] = pl;
+    };
+    // 공통 조각의 순서가 여기서 그대로면 상대편의 정렬을 따른다.
+    const common = (id) => before.has(id) && mine.has(id) && theirs.has(id);
+    const order = (map) => [...map.keys()].filter(common);
+    const ids = same(order(before), order(mine))
+        ? new Set([...theirs.keys(), ...mine.keys()])
+        : new Set([...mine.keys(), ...theirs.keys()]);
+    for (const id of ids) {
+        const b = before.get(id), l = mine.get(id), r = theirs.get(id);
+        if (!l || !r) {
+            const kept = l || r;
+            if (!b || !same(b, kept)) {
+                if (b) conflicts.add(id); // 삭제와 수정이 겹치면 수정을 살린다
+                add(kept);
+            }
+            continue;
+        }
+        const choose = (old, left, right) => {
+            if (same(left, old)) return right;
+            if (!same(right, old) && !same(left, right)) conflicts.add(id);
+            return left;
+        };
+        const fields = (old, left, right, nested = false) => {
+            const out = Object.create(null);
+            for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
+                const get = (obj) => obj && Object.hasOwn(obj, key) ? obj[key] : undefined;
+                const a = get(old), x = get(left), y = get(right);
+                // 같은 조각을 양쪽에서 다른 프리셋에 연결한 경우 추가/해제를 각각 반영한다.
+                if (!nested && key === 'presets' && Array.isArray(x) && Array.isArray(y)) {
+                    const names = new Set([...(a ?? []), ...x, ...y]);
+                    const linked = [...names].filter(name => choose(!!a?.includes(name), x.includes(name), y.includes(name)));
+                    if (linked.length) out.presets = linked;
+                    else {
+                        // 교집합이 사라져도 실수로 '모든 프리셋'으로 넓히지 않는다.
+                        conflicts.add(id);
+                        out.presets = x;
+                    }
+                    continue;
+                }
+                const value = !nested && ['places', 'autoPlacements', 'proposals'].includes(key)
+                    ? fields(a, x ?? {}, y ?? {}, true) : choose(a, x, y);
+                if (value !== undefined) out[key] = value;
+            }
+            return out;
+        };
+        add(fields(b, l, r));
+        if (l.text !== r.text && l.text !== b?.text && r.text !== b?.text) {
+            copies.push({ ...r, id: newItem().id, name: (r.name || '조각') + ' (충돌 사본)', enabled: false });
+        }
+    }
+    copies.forEach(add);
+    return { items, placements, conflicts: conflicts.size, copies: copies.length };
+}
+
+let syncedSnap; // 설정 저장과 별개로, 실제 읽거나 업로드한 파일만 기준으로 삼는다
+let revision;
+let lastWrite;
+let syncQueue = Promise.resolve();
 let lastPull = 0;
 let pushTimer;
-const markSynced = () => { syncedSnap = snapshot(S()); };
 
 function redrawAll() {
     if (panelOpen()) renderList(); else dirty = true;
+    redrawQuick?.();
     refreshPreview();
     drawMenu();
 }
 
 async function readRemote() {
     const r = await fetch(`/user/files/${SYNC_FILE}`, { cache: 'no-store' });
-    if (!r.ok) return null; // 아직 파일이 없다
+    if (r.status === 404) return null;
+    if (!r.ok) throw new Error(`동기화 읽기 실패 (${r.status})`);
     const data = await r.json();
-    return data && Array.isArray(data.items) ? data : null;
+    const ids = new Set();
+    const valid = Array.isArray(data?.items) && data.items.every((it) => {
+        if (!it || typeof it.id !== 'string' || !it.id || ids.has(it.id) || typeof it.text !== 'string') return false;
+        ids.add(it.id);
+        return !it.presets || Array.isArray(it.presets);
+    });
+    if (!valid || !record(data.placements ?? {}) || !Object.values(data.placements ?? {}).every(record)) {
+        throw new Error('동기화 파일 형식 오류');
+    }
+    return data;
 }
 
-// 실리가 설정을 저장한 뒤에만 부른다: 조각이 바뀌었을 때만 작은 파일을 새로 쓴다
+function acceptRemote(remote) {
+    const incoming = snapshot(remote);
+    const local = snapshot(S());
+    const rev = remote.rev ?? `legacy-${remote.at ?? 0}`;
+    // 두 기기가 같은 파일을 읽고 연달아 업로드했으면, 두 쓰기의 공통 원본으로 돌아간다.
+    const sibling = lastWrite && rev !== revision && remote.parent === lastWrite.parent;
+    // 같은 버전의 파일을 읽은 뒤 설정만 저장하고 종료한 경우에는 그 설정이 아직 업로드되지 않았다.
+    const resume = revision === undefined && S().syncRev === rev;
+    const base = sibling ? lastWrite.before : resume ? incoming : syncedSnap;
+    if (rev !== revision) lastWrite = undefined;
+    revision = S().syncRev = rev;
+    syncedSnap = incoming;
+    if (incoming === local || incoming === base) return;
+    const merged = local === base ? JSON.parse(incoming)
+        : mergeSync(JSON.parse(base), JSON.parse(local), JSON.parse(incoming));
+    if (merged.conflicts) {
+        const extra = merged.copies ? ` 본문이 겹친 ${merged.copies}개는 꺼진 사본도 남겼어요.` : '';
+        toastr.warning(`조각 ${merged.conflicts}개에서 수정이 겹쳐 이 기기의 값이나 삭제 전 수정본을 유지했어요.${extra}`, '🧩 조각 프롬 퍼즐');
+    }
+    if (snapshot(merged) === local) return;
+    const folded = new Map(S().items.map((it) => [it.id, it.collapsed]));
+    S().items = merged.items.map((it) => ({ ...it, collapsed: folded.get(it.id) ?? true }));
+    S().placements = merged.placements;
+    rememberFolds();
+    checks.clear();
+    lastCheck = '';
+    saveSettingsDebounced();
+    redrawAll();
+    toastr.info('다른 기기에서 바꾼 조각을 불러왔어요.', '🧩 조각 프롬 퍼즐');
+}
+
 function pushSoon() {
     clearTimeout(pushTimer);
     pushTimer = setTimeout(pushRemote, 1500);
 }
-async function pushRemote() {
-    pushTimer = undefined;
-    const snap = snapshot(S());
-    if (snap === pushedSnap) return;
-    try {
-        const text = JSON.stringify({ items: S().items, placements: S().placements, at: Date.now() });
-        const b64 = await new Promise((ok, no) => {
-            const fr = new FileReader();
-            fr.onload = () => ok(String(fr.result).split(',')[1]);
-            fr.onerror = () => no(fr.error);
-            fr.readAsDataURL(new Blob([text], { type: 'text/plain' }));
-        });
-        const r = await fetch('/api/files/upload', { method: 'POST', headers: getContext().getRequestHeaders(), body: JSON.stringify({ name: SYNC_FILE, data: b64 }) });
-        if (r.ok) pushedSnap = snap;
-    } catch { /* 다음 저장 때 다시 쓴다 */ }
+
+async function upload(snap) {
+    const parent = revision ?? 'missing';
+    const rev = newItem().id;
+    const text = JSON.stringify({ ...JSON.parse(snap), at: Date.now(), rev, parent });
+    const b64 = await new Promise((ok, no) => {
+        const fr = new FileReader();
+        fr.onload = () => ok(String(fr.result).split(',')[1]);
+        fr.onerror = () => no(fr.error);
+        fr.readAsDataURL(new Blob([text], { type: 'text/plain' }));
+    });
+    const r = await fetch('/api/files/upload', { method: 'POST', headers: getContext().getRequestHeaders(), body: JSON.stringify({ name: SYNC_FILE, data: b64 }) });
+    if (!r.ok) throw new Error(`동기화 쓰기 실패 (${r.status})`);
+    lastWrite = { parent, before: syncedSnap };
+    revision = S().syncRev = rev;
+    syncedSnap = snap;
+    // 파일 API에는 조건부 쓰기가 없다. 바로 뒤에 덮인 경우에도 다시 합친다.
+    setTimeout(() => { if (revision === rev) pullRemote(true); }, 2000);
 }
 
-async function pullRemote(force = false) {
-    if (pulling || (!force && Date.now() - lastPull < 15000)) return;
-    pulling = true;
-    lastPull = Date.now();
-    try {
+// 한 기기의 읽기와 쓰기를 직렬화한다. 실제로 쓸 때는 작은 파일을 먼저 다시 확인한다.
+function syncRemote(write) {
+    syncQueue = syncQueue.then(async () => {
+        if (write && snapshot(S()) === syncedSnap) return;
         const remote = await readRemote();
-        if (!remote) return;
-        const remoteSnap = snapshot(remote);
-        pushedSnap = remoteSnap;
-        const localSnap = snapshot(S());
-        if (remoteSnap === localSnap) { syncedSnap = localSnap; return; }
-        if (remoteSnap === syncedSnap) { pushSoon(); return; } // 파일은 그대로고 이 기기만 바뀌었다
-        const items = remote.items.filter((it) => it && typeof it.id === 'string');
-        const placements = remote.placements && typeof remote.placements === 'object' ? remote.placements : {};
-        const folded = new Map(S().items.map((it) => [it.id, it.collapsed]));
-        if (localSnap === syncedSnap) {
-            // 이 기기에서는 바꾼 게 없다: 파일 것을 쓰되 접힘 상태는 이 기기 것을 둔다
-            S().items = items.map((it) => ({ ...structuredClone(it), collapsed: folded.has(it.id) ? folded.get(it.id) : true }));
-            S().placements = structuredClone(placements);
-            syncedSnap = snapshot(S());
-            redrawAll();
-            toastr.info('다른 기기에서 바꾼 조각을 불러왔어요.', '🧩 조각 프롬 퍼즐');
-            return;
-        }
-        // 양쪽 다 바뀌었다: 이 기기 것은 그대로 두고, 파일에만 있는 조각과 자리를 더한다 (지운 건 되살아날 수 있지만 잃지는 않는다)
-        const added = items.filter((it) => !folded.has(it.id));
-        for (const it of added) S().items.push({ ...structuredClone(it), collapsed: true });
-        for (const [preset, map] of Object.entries(placements)) {
-            if (!map || typeof map !== 'object') continue;
-            const mine = S().placements[preset] ||= {};
-            for (const [id, pl] of Object.entries(map)) if (!(id in mine)) mine[id] = structuredClone(pl);
-        }
-        syncedSnap = remoteSnap;
-        redrawAll();
-        saveSettingsDebounced();
-        if (added.length) toastr.info(`다른 기기에서 넣은 조각 ${added.length}개를 합쳤어요.`, '🧩 조각 프롬 퍼즐');
-    } catch { /* 못 읽으면 다음에 다시 본다 */ } finally {
-        pulling = false;
-    }
+        if (remote) acceptRemote(remote);
+        const snap = snapshot(S());
+        if (snap === syncedSnap && (remote || !S().items.length)) return;
+        if (write || !remote) await upload(snap);
+        if (snapshot(S()) !== syncedSnap) pushSoon();
+    }).catch((error) => console.warn('[조각프롬] 다음 동기화 때 다시 시도합니다.', error));
+    return syncQueue;
 }
 
-// 켤 때: settings.json에서 방금 읽은 것이 가장 새것이다. 파일이 없거나 다르면 한가할 때 새로 써 둔다
+function pushRemote() {
+    pushTimer = undefined;
+    return syncRemote(true);
+}
+
+function pullRemote(force = false) {
+    if (!force && Date.now() - lastPull < 15000) return syncQueue;
+    lastPull = Date.now();
+    return syncRemote(false);
+}
+
 function syncAtStart() {
-    readRemote().then((remote) => {
-        if (remote) pushedSnap = snapshot(remote);
-        if (S().items.length || remote) pushSoon();
-    }).catch(() => {});
+    return pullRemote();
 }
 
 /* ---------- 초기화 ---------- */
@@ -2269,7 +2432,8 @@ jQuery(() => {
     extension_settings[MODULE] = { items: [], placements: {}, ...saved };
     if (!Array.isArray(S().items)) S().items = [];
     if (!S().placements || typeof S().placements !== 'object') S().placements = {};
-    markSynced(); // 방금 서버에서 불러온 상태
+    restoreFolds();
+    syncedSnap = snapshot(S());
 
     delete S().finderNamesOnly;
     delete S().finderScope;
@@ -2313,9 +2477,10 @@ jQuery(() => {
             if (main_api === 'openai') armed++; // 다른 연결 방식은 BEFORE만 한 번 더 보낼 때가 있다
         });
     }
+    let stopped = 0;
     let building = 0; // 넣은 뒤 아직 PROMPT_READY가 안 온 본 생성 수 (건조 실행 포함)
     let sends = 0; // 그중 실제로 보내는 것 (빠짐 검사용)
-    const insertNow = (data) => {
+    const insertNow = async (data) => {
         if (gated) {
             if (!armed) return; // generateRaw
             armed--;
@@ -2325,6 +2490,16 @@ jQuery(() => {
         const dryRun = gated ? !!data?.dryRun : false;
         // 캐릭터 없이 하는 토큰 세기는 PROMPT_READY 없이 끝난다
         if (dryRun && !openai.promptManager?.activeCharacter) return;
+        // 실리는 이름부터 바꾸고 나중에 새 배열을 설치한다. 실제 전송은 전환 완료 후 조립한다.
+        if (!dryRun && type !== 'quiet' && switchingPreset && openai.getPresetApplicationPromise) {
+            const started = stopped;
+            let epoch;
+            do {
+                epoch = presetEpoch;
+                await openai.getPresetApplicationPromise();
+            } while (epoch !== presetEpoch && switchingPreset);
+            if (started !== stopped || main_api !== 'openai') return;
+        }
         building++;
         if (type === 'quiet') return;
         if (!dryRun) sends++;
@@ -2332,7 +2507,7 @@ jQuery(() => {
     };
     // 이 이벤트가 없는 예전 실리에서는 생성 시작 때 넣는다
     on(event_types.GENERATE_AFTER_COMBINE_PROMPTS || event_types.GENERATION_STARTED, insertNow);
-    on(event_types.GENERATION_STOPPED, () => { pending = []; });
+    on(event_types.GENERATION_STOPPED, () => { stopped++; pending = []; armed = 0; });
     on(event_types.PRESET_RENAMED, (e) => {
         if (e?.apiId === 'openai') renamePreset(e.oldName, e.newName);
     });
@@ -2371,12 +2546,24 @@ jQuery(() => {
     };
     on(event_types.GENERATION_ENDED, stripAll);
     on(event_types.GENERATION_STOPPED, stripAll);
-    on(event_types.OAI_PRESET_CHANGED_BEFORE, strip);
+    on(event_types.OAI_PRESET_CHANGED_BEFORE, () => {
+        switchingPreset++;
+        presetEpoch++;
+        clearTimeout(findTimer);
+        finding.clear();
+        waiting = false;
+        stripAll();
+    });
     on(event_types.OAI_PRESET_CHANGED_AFTER, () => {
+        switchingPreset = Math.max(0, switchingPreset - 1);
+        if (switchingPreset) return;
+        promptMap = mappedPrompts = null;
+        seenBuild = undefined;
+        cleanLeftovers();
         failed.clear();
         checks.clear();
         lastCheck = '';
-        setTimeout(renderList, 0);
+        setTimeout(redrawAll, 0);
         findForNewPreset();
     });
     on(event_types.CHAT_CHANGED, () => setTimeout(renderList, 0));

@@ -1,0 +1,441 @@
+// Run with Node 20+ from the extension directory: node --test tests/regression.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+const source = readFileSync(process.env.INDEX_JS || new URL('../index.js', import.meta.url), 'utf8');
+const body = source.slice(source.indexOf('const { oai_settings }')).replaceAll('import.meta.url', JSON.stringify(import.meta.url));
+const piece = (id) => ({ id, name: id, text: 'text ' + id, enabled: true, collapsed: false });
+const initial = () => ({ items: [piece('X'), piece('Y')], placements: { A: { X: { anchor: 'a' } } } });
+const server = () => ({ file: initial(), gets: 0, posts: 0 });
+const texts = (state) => Object.fromEntries(state.items.map(it => [it.id, it.text]));
+const deferred = () => {
+    let resolve;
+    const promise = new Promise(done => { resolve = done; });
+    return { promise, resolve };
+};
+
+// Load the real extension in separate scopes. Stub only the browser, SillyTavern and the file server.
+function device(db, settings = initial(), storage = new Map()) {
+    const extension_settings = { jogak_prom: structuredClone(settings) };
+    const events = new Map();
+    const timers = new Map();
+    let timer = 0;
+    const warnings = [];
+    const saved = [];
+    const eventSource = {
+        on(name, fn) {
+            if (!events.has(name)) events.set(name, []);
+            events.get(name).push(fn);
+        },
+    };
+    async function emit(name, ...args) {
+        for (const handler of events.get(name) || []) await handler(...args);
+    }
+    async function run(ms) {
+        for (const [id, t] of [...timers]) {
+            if (t.ms === ms && timers.delete(id)) await t.fn();
+        }
+    }
+    const oai = { preset_settings_openai: 'A', prompts: [{ identifier: 'a', name: 'Role' }] };
+    const manager = {
+        serviceSettings: oai, activeCharacter: { id: 1 }, order: [{ identifier: 'a', enabled: true }],
+        getPromptOrderForCharacter() { return this.order; },
+    };
+    const openai = { oai_settings: oai, promptManager: manager };
+    const el = { addEventListener() {}, before() {}, querySelector: () => el };
+    const jq = new Proxy({}, { get: (_, k) => k === '0' ? undefined : () => jq });
+    const host = {
+        openai, extension_settings, main_api: 'openai', eventSource,
+        event_types: new Proxy({}, { get: (_, k) => k }),
+        saveSettingsDebounced: () => saved.push(structuredClone(extension_settings.jogak_prom)),
+        getContext: () => ({ getRequestHeaders: () => ({}) }),
+        generateRaw: () => db.ai,
+        $: () => jq, jQuery: fn => fn(), document: { ...el, getElementById: () => el, createElement: () => el },
+        getComputedStyle: () => ({ color: 'rgb(0,0,0)' }),
+        requestAnimationFrame: () => 1, IntersectionObserver: class { observe() {} },
+        localStorage: { setItem: (key, data) => storage.set(key, data), getItem: key => storage.get(key) ?? null },
+        setTimeout(fn, ms) { timers.set(++timer, { fn, ms }); return timer; },
+        clearTimeout: id => timers.delete(id),
+        toastr: { warning: msg => warnings.push(msg), info() {}, success() {}, clear() {} },
+        console: { warn: (...args) => warnings.push(String(args[1])) },
+        FileReader: class {
+            async readAsDataURL(blob) {
+                this.result = 'data:text/plain;base64,' + Buffer.from(await blob.arrayBuffer()).toString('base64');
+                this.onload();
+            }
+        },
+        async fetch(url, opts) {
+            if (url instanceof URL && url.pathname.endsWith('/manifest.json')) return { json: () => ({}) };
+            if (url === '/user/files/jogak-prom-sync.txt' && opts.cache === 'no-store') {
+                db.gets++;
+                const value = structuredClone(db.file);
+                return { ok: !!value && !db.failRead, status: db.failRead ? 503 : value ? 200 : 404, json: () => value };
+            }
+            if (url === '/api/files/upload' && opts.method === 'POST') {
+                const { name, data } = JSON.parse(opts.body);
+                if (name !== 'jogak-prom-sync.txt') throw Error('wrong sync file');
+                db.posts++;
+                await db.beforeWrite?.();
+                if (db.failWrite) return { ok: false, status: 503 };
+                db.file = JSON.parse(Buffer.from(data, 'base64').toString());
+                return { ok: true };
+            }
+            throw Error('Unexpected request ' + url);
+        },
+    };
+    const load = new Function(...Object.keys(host), body + '\nreturn { S, pullRemote, pushRemote, syncAtStart, activeItems, putHtml, spotHtml, pressPut, checks, findPlaces, promptName, rememberFolds: typeof rememberFolds === "function" && rememberFolds };');
+    const api = load(...Object.values(host));
+    async function preset(name, id) {
+        oai.preset_settings_openai = name;
+        await emit('OAI_PRESET_CHANGED_BEFORE');
+        manager.serviceSettings = { prompts: [{ identifier: id, name: 'Role' }] };
+        manager.order = [{ identifier: id, enabled: true }];
+        await emit('OAI_PRESET_CHANGED_AFTER');
+        await run(0);
+    }
+    async function begin(type = 'normal', dryRun = false) {
+        await emit('GENERATION_STARTED', type, {}, dryRun);
+        await emit('GENERATE_BEFORE_COMBINE_PROMPTS');
+        await emit('GENERATE_AFTER_COMBINE_PROMPTS', { dryRun });
+    }
+    function messages() {
+        return manager.order.filter(e => e.enabled).map(e => manager.serviceSettings.prompts.find(p => p.identifier === e.identifier))
+            .filter(p => p?.content).map(p => ({ role: p.role, content: p.content }));
+    }
+    async function send(chat = messages()) {
+        await emit('CHAT_COMPLETION_PROMPT_READY', { chat, dryRun: false });
+        await emit('CHAT_COMPLETION_SETTINGS_READY', { messages: chat });
+        await emit('GENERATION_ENDED');
+    }
+    return { ...api, emit, run, preset, begin, messages, send, saved, warnings, manager, openai, oai,
+        state: api.S(), item: id => api.S().items.find(it => it.id === id),
+        async save() { await emit('SETTINGS_UPDATED'); await run(1500); } };
+}
+
+for (const first of ['PC', 'phone']) {
+    test(first + ' saves first: existing X and Y, SETTINGS_UPDATED before second pull', async () => {
+        const db = server(), pc = device(db), phone = device(db);
+        pc.item('X').text = 'PC';
+        phone.item('Y').text = 'phone';
+        phone.item('X').collapsed = true;
+        const [a, b] = first === 'PC' ? [pc, phone] : [phone, pc];
+        await a.save();
+        await b.emit('SETTINGS_UPDATED');
+        await b.pullRemote(true);
+        assert.deepEqual(texts(b.state), { X: 'PC', Y: 'phone' });
+        await b.run(1500);
+        await a.pullRemote(true);
+        assert.deepEqual(texts(db.file), { X: 'PC', Y: 'phone' });
+        assert.deepEqual(texts(a.state), texts(db.file));
+        assert.equal(pc.item('X').collapsed, false);
+        assert.equal(phone.item('X').collapsed, true);
+        assert.ok(db.file.items.every(it => !('collapsed' in it)));
+        assert.equal(db.posts, 2);
+        assert.deepEqual([...pc.warnings, ...phone.warnings], []);
+    });
+    test(first + ' saves first: no intervening pull, additions and deletion', async () => {
+        const db = server(), pc = device(db), phone = device(db);
+        pc.state.items.push(piece('P'));
+        phone.state.items.push(piece('M'));
+        phone.state.items.shift();
+        delete phone.state.placements.A.X;
+        pc.item('Y').text = 'PC';
+        for (const d of first === 'PC' ? [pc, phone] : [phone, pc]) await d.save();
+        assert.deepEqual(texts(db.file), { P: 'text P', M: 'text M', Y: 'PC' });
+        assert.equal(db.file.placements.A?.X, undefined);
+        await pc.pullRemote(true);
+        await phone.pullRemote(true);
+        assert.equal(phone.item('P').collapsed, true);
+        assert.equal(pc.item('M').collapsed, true);
+    });
+}
+
+test('same ID independent fields and placements, removed field, remote order', async () => {
+    const db = server(), d = device(db);
+    d.item('X').role = 'user';
+    d.item('X').autoPlacements = { B: { anchor: 'b' } };
+    d.state.placements.B = { X: { anchor: 'b' } };
+    db.file.items[0].text = 'remote';
+    delete db.file.items[0].name;
+    db.file.items[0].autoPlacements = { A: { anchor: 'a' } };
+    db.file.placements.A.X.anchor = 'new';
+    db.file.items.reverse();
+    await d.save();
+    const x = db.file.items[1];
+    assert.equal(x.id, 'X');
+    assert.equal(x.text, 'remote');
+    assert.equal(x.role, 'user');
+    assert.equal(x.name, undefined);
+    assert.deepEqual(x.autoPlacements, { A: { anchor: 'a' }, B: { anchor: 'b' } });
+    assert.deepEqual(db.file.placements, { A: { X: { anchor: 'new' } }, B: { X: { anchor: 'b' } } });
+});
+
+test('same text field conflict retains both versions and activates only one', async () => {
+    const db = server(), d = device(db);
+    d.item('X').text = 'local';
+    db.file.items[0].text = 'remote';
+    await d.save();
+    await d.pullRemote(true);
+    const copy = db.file.items.find(it => it.text === 'remote');
+    assert.ok(copy && !copy.enabled && copy.id !== 'X');
+    assert.equal(db.file.placements.A[copy.id].anchor, 'a');
+    assert.equal(d.item('X').text, 'local');
+    assert.equal(d.warnings.length, 1);
+    assert.equal(d.state.items.length, 3);
+});
+
+test('delete vs edit in both directions, including placement-only edit', async () => {
+    for (const del of ['local', 'remote']) {
+        const db = server(), d = device(db);
+        const [remove, edit] = del === 'local' ? [d.state, db.file] : [db.file, d.state];
+        remove.items.shift();
+        delete remove.placements.A.X;
+        edit.placements.A.X.anchor = 'moved';
+        await d.save();
+        assert.equal(db.file.placements.A.X.anchor, 'moved');
+        assert.equal(d.item('X').text, 'text X');
+        assert.equal(d.warnings.length, 1);
+    }
+});
+
+test('deleting last item propagates, empty snapshot does not resurrect', async () => {
+    const db = server(), a = device(db), b = device(db);
+    a.state.items = [];
+    a.state.placements = {};
+    await a.save();
+    await b.pullRemote(true);
+    await b.save();
+    assert.equal(b.state.items.length, 0);
+    assert.equal(db.posts, 1);
+});
+
+test('startup reads changed small file and persists it without echo, folds alone never upload', async () => {
+    const db = server(), d = device(db);
+    db.file.items[0].text = 'updated';
+    await d.run(6000);
+    assert.equal(d.item('X').text, 'updated');
+    assert.equal(d.saved.at(-1).items[0].text, 'updated');
+    d.item('X').collapsed = true;
+    await d.save();
+    await d.pullRemote();
+    assert.deepEqual([db.posts, db.gets], [0, 1]);
+});
+
+test('failed reads and malformed snapshots do not allow a blind overwrite, failed POST retries', async () => {
+    const db = server(), d = device(db);
+    d.item('Y').text = 'new';
+    db.failRead = true;
+    await d.save();
+    db.failRead = false;
+    db.file.items.push(piece('X'));
+    await d.save();
+    assert.equal(db.posts, 0);
+    db.file.items.pop();
+    db.failWrite = true;
+    await d.save();
+    db.failWrite = false;
+    await d.save();
+    assert.equal(db.posts, 2);
+    assert.equal(db.file.items[1].text, 'new');
+});
+
+test('404 creates small file and edits during upload are not marked saved', async () => {
+    const db = server(), d = device(db);
+    db.file = null;
+    const started = deferred(), resume = deferred();
+    db.beforeWrite = () => { started.resolve(); return resume.promise; };
+    const writing = d.pullRemote(true);
+    await Promise.race([started.promise, writing]);
+    assert.equal(db.posts, 1);
+    d.item('Y').text = 'during upload';
+    const pending = d.pullRemote(true);
+    resume.resolve();
+    await Promise.all([writing, pending]);
+    await d.run(1500);
+    assert.equal(db.file.items[1].text, 'during upload');
+    assert.equal(db.posts, 2);
+});
+
+test('overlapping GET/POST on two devices repairs a late overwrite on verification', async () => {
+    const db = server(), pc = device(db), phone = device(db);
+    pc.item('X').text = 'PC';
+    phone.item('Y').text = 'phone';
+    const both = deferred();
+    db.beforeWrite = () => { if (db.posts === 2) both.resolve(); return both.promise; };
+    await Promise.all([pc.save(), phone.save()]);
+    for (const d of [pc, phone]) await d.run(2000);
+    for (const d of [pc, phone]) await d.run(1500);
+    assert.deepEqual(texts(db.file), { X: 'PC', Y: 'phone' });
+    assert.equal(db.posts, 3);
+});
+
+test('preset A → B → C → A: global and linked pieces are actually in manager messages, exactly once', async () => {
+    const d = device(server());
+    d.item('X').presets = ['A', 'B'];
+    d.state.placements.B = { X: { anchor: 'b', where: 'before' } };
+    d.item('Y').placement = { anchor: 'unknown', anchorName: 'Role', where: 'after' };
+    for (const name of ['A', 'B', 'C', 'A']) {
+        const id = name.toLowerCase();
+        await d.preset(name, id);
+        await d.begin();
+        const expected = name === 'C' ? ['text Y'] : ['text X', 'text Y'];
+        assert.deepEqual(d.messages().map(m => m.content), expected);
+        if (name === 'B') assert.equal(d.manager.order[0].identifier, 'jogak_prom_X');
+        await d.send();
+        assert.equal(d.manager.serviceSettings.prompts.length, 1);
+        assert.deepEqual(d.manager.order.map(e => e.identifier), [id]);
+        assert.equal(d.checks.get('Y').state, 'ok');
+        assert.equal(d.checks.has('X'), name !== 'C');
+    }
+});
+
+test('switch in flight: wait for new prompt order before real generation', async () => {
+    const d = device(server()), ready = deferred();
+    d.openai.getPresetApplicationPromise = () => ready.promise;
+    d.oai.preset_settings_openai = 'B';
+    await d.emit('OAI_PRESET_CHANGED_BEFORE');
+    const started = d.begin();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(d.messages(), []);
+    d.oai.prompts = [{ identifier: 'b', name: 'New' }];
+    d.manager.order = [{ identifier: 'b', enabled: true }];
+    await d.emit('OAI_PRESET_CHANGED_AFTER');
+    ready.resolve();
+    await started;
+    assert.deepEqual(d.messages().map(m => m.content), ['text X', 'text Y']);
+    await d.send();
+});
+
+test('unlinked AI placement never claims success, enabling links the current preset', async () => {
+    const d = device(server()), x = d.item('X');
+    Object.assign(x, { presets: ['B'], auto: true, autoPlacements: { A: { anchor: 'a', where: 'before' } } });
+    assert.doesNotMatch(d.spotHtml(x, d.manager.order), /적용됨/);
+    assert.match(d.putHtml(x), /연결하기/);
+    x.enabled = false;
+    d.pressPut(x);
+    assert.deepEqual(x.presets, ['B', 'A']);
+    assert.doesNotMatch(d.putHtml(x), /적용됨/);
+    await d.begin();
+    assert.equal(d.messages()[0].content, x.text);
+    await d.send();
+    assert.match(d.putHtml(x), /적용됨/);
+});
+
+test('missing actual send, global off and empty order do not show verified success', async () => {
+    const d = device(server()), x = d.item('X');
+    await d.begin();
+    await d.send([]);
+    assert.match(d.putHtml(x), /누락됨/);
+    d.state.off = true;
+    await d.begin();
+    assert.deepEqual(d.messages(), []);
+    assert.match(d.putHtml(x), /전체 꺼짐/);
+    await d.send();
+    d.state.off = false;
+    d.manager.order = [];
+    assert.match(d.putHtml(x), /대기 중/);
+});
+
+test('old arrays cleaned on switch, preset cache reset, no raw or quiet injection', async () => {
+    const d = device(server());
+    await d.begin();
+    const old = d.oai.prompts, order = d.manager.order;
+    d.oai.prompts = [{ identifier: 'a', name: 'changed' }];
+    await d.emit('OAI_PRESET_CHANGED_BEFORE');
+    await d.emit('OAI_PRESET_CHANGED_AFTER');
+    assert.equal(old.length, 1);
+    assert.equal(order.length, 1);
+    assert.equal(d.promptName('a'), 'changed');
+    await d.emit('GENERATE_AFTER_COMBINE_PROMPTS', {});
+    assert.deepEqual(d.messages(), []);
+    await d.begin('quiet');
+    assert.deepEqual(d.messages(), []);
+});
+
+test('stale AI result cannot mask auto-placement on the next preset', async () => {
+    const db = server(), d = device(db), answer = deferred();
+    const x = d.item('X');
+    x.auto = true;
+    db.ai = answer.promise;
+    const old = d.findPlaces([x], true);
+    await d.preset('B', 'b');
+    db.ai = '{"placements":[{"snippet":1,"index":1}]}';
+    await d.findPlaces([x], true);
+    answer.resolve('{"placements":[{"snippet":1,"index":1}]}');
+    await old;
+    assert.equal(x.autoPlacements?.B?.anchor, 'b');
+    assert.equal(x.autoPlacements?.A, undefined);
+});
+
+test('direct pull before local settings save keeps PC X and unsaved phone Y', async () => {
+    const db = server(), phone = device(db);
+    db.file.items[0].text = 'PC X';
+    phone.item('Y').text = 'phone Y';
+    await phone.pullRemote(true);
+    assert.deepEqual(texts(phone.state), { X: 'PC X', Y: 'phone Y' });
+    await phone.run(1500);
+    assert.deepEqual(texts(db.file), texts(phone.state));
+});
+
+test('simultaneous links to B and C are kept without activating other presets', async () => {
+    const db = server();
+    db.file.items[0].presets = ['A'];
+    const d = device(db, db.file);
+    db.file.items[0].presets.push('B');
+    d.item('X').presets.push('C');
+    await d.save();
+    assert.deepEqual(db.file.items[0].presets.sort(), ['A', 'B', 'C']);
+});
+
+test('reload after settings save but before file upload retains pending edits', async () => {
+    const db = server();
+    db.file.rev = 'v1';
+    const d = device(db);
+    await d.pullRemote(true);
+    d.item('X').text = 'pending';
+    const restarted = device(db, d.state);
+    await restarted.run(6000);
+    await restarted.run(1500);
+    assert.equal(db.file.items[0].text, 'pending');
+});
+
+test('device folds survive reloading settings from another device', () => {
+    const db = server(), storage = new Map(), pc = device(db, initial(), storage);
+    pc.item('Y').collapsed = true;
+    pc.rememberFolds();
+    const reload = device(db, initial(), storage);
+    assert.equal(reload.item('Y').collapsed, true);
+    assert.equal(device(db).item('Y').collapsed, false);
+});
+
+test('stopping generation while switching leaves no stale injection', async () => {
+    const d = device(server()), ready = deferred();
+    d.openai.getPresetApplicationPromise = () => ready.promise;
+    await d.emit('OAI_PRESET_CHANGED_BEFORE');
+    const waiting = d.begin();
+    await new Promise(resolve => setImmediate(resolve));
+    await d.emit('GENERATION_STOPPED');
+    await d.emit('OAI_PRESET_CHANGED_AFTER');
+    ready.resolve();
+    await waiting;
+    assert.deepEqual(d.messages(), []);
+    await d.begin();
+    assert.equal(d.messages().length, 2);
+});
+
+test('per-preset depth and anchor fallback do not leak on return to A', async () => {
+    const d = device(server());
+    d.state.placements.B = { X: { anchor: '__depth__:3' } };
+    d.state.placements.C = { X: { anchor: 'missing' } };
+    for (const name of ['A', 'B', 'C', 'A']) {
+        await d.preset(name, name.toLowerCase());
+        await d.begin();
+        const prompts = d.manager.serviceSettings.prompts.filter(p => p.identifier === 'jogak_prom_X');
+        assert.equal(prompts.length, 1);
+        assert.equal(prompts[0].injection_position, name === 'B' ? 1 : 0);
+        if (name === 'B') assert.equal(prompts[0].injection_depth, 3);
+        assert.equal(d.manager.order[1].identifier, 'jogak_prom_X');
+        await d.send();
+    }
+});

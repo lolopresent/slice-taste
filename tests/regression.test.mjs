@@ -49,7 +49,7 @@ function device(db, settings = initial(), storage = new Map()) {
         openai, extension_settings, main_api: 'openai', eventSource,
         event_types: new Proxy({}, { get: (_, k) => k }),
         saveSettingsDebounced: () => saved.push(structuredClone(extension_settings.jogak_prom)),
-        getContext: () => ({ getRequestHeaders: () => ({}) }),
+        getContext: () => ({ getRequestHeaders: () => ({}), getChatCompletionModel: () => oai.model }),
         generateRaw: () => db.ai,
         $: () => jq, jQuery: fn => fn(), document: { ...el, getElementById: () => el, createElement: () => el },
         getComputedStyle: () => ({ color: 'rgb(0,0,0)' }),
@@ -84,7 +84,7 @@ function device(db, settings = initial(), storage = new Map()) {
             throw Error('Unexpected request ' + url);
         },
     };
-    const load = new Function(...Object.keys(host), body + '\nreturn { S, pullRemote, pushRemote, syncAtStart, activeItems, putHtml, spotHtml, pressPut, checks, findPlaces, promptName, rememberFolds: typeof rememberFolds === "function" && rememberFolds };');
+    const load = new Function(...Object.keys(host), body + '\nreturn { S, pullRemote, pushRemote, syncAtStart, activeItems, putHtml, spotHtml, pressPut, checks, findPlaces, promptName, last: () => lastCheck, rememberFolds: typeof rememberFolds === "function" && rememberFolds };');
     const api = load(...Object.values(host));
     async function preset(name, id) {
         oai.preset_settings_openai = name;
@@ -438,4 +438,109 @@ test('per-preset depth and anchor fallback do not leak on return to A', async ()
         assert.equal(d.manager.order[1].identifier, 'jogak_prom_X');
         await d.send();
     }
+});
+
+// Simulate ST's Chat Completion events. No provider requests or credentials.
+const routes = [
+    ['vertexai', 'gemini-test'], ['openrouter', 'vendor/model-test'],
+    ['custom', 'compatible-test'], ['deepseek', 'deepseek-chat'], ['nanogpt', 'nano-test'],
+];
+
+async function connect(d, source, model) {
+    d.oai.chat_completion_source = source;
+    d.oai.model = model;
+    await d.emit('CHATCOMPLETION_SOURCE_CHANGED', source);
+    await d.emit('CHATCOMPLETION_MODEL_CHANGED', model);
+    await d.emit('CONNECTION_PROFILE_LOADED', source);
+    await d.run(0);
+}
+
+async function request(d) {
+    const chat = d.messages();
+    await d.emit('CHAT_COMPLETION_PROMPT_READY', { chat, dryRun: false });
+    return { messages: chat, type: 'normal', model: d.oai.model, chat_completion_source: d.oai.chat_completion_source };
+}
+
+test('switch provider without switching preset: clear last result, check fresh messages exactly once', async () => {
+    const d = device(server());
+    for (const [source, model] of [...routes, routes[0]]) {
+        await connect(d, source, model);
+        assert.equal(d.checks.size, 0);
+        assert.doesNotMatch(d.putHtml(d.item('X')), /적용됨/);
+        await d.begin();
+        const data = await request(d);
+        assert.deepEqual(data.messages.map(m => m.content), ['text X', 'text Y']);
+        await d.emit('CHAT_COMPLETION_SETTINGS_READY', data);
+        assert.equal(d.checks.get('X')?.state, 'ok');
+        assert.ok(d.last().includes(source) && d.last().includes(model));
+        await d.emit('GENERATION_ENDED');
+    }
+});
+
+test('model-only change clears previous success and late request from previous model', async () => {
+    const d = device(server());
+    await connect(d, ...routes[1]);
+    await d.begin();
+    await d.send();
+    assert.match(d.putHtml(d.item('X')), /적용됨/);
+    await d.begin();
+    const old = await request(d);
+    d.oai.model = 'model-2';
+    await d.emit('CHATCOMPLETION_MODEL_CHANGED', 'model-2');
+    assert.equal(d.checks.size, 0);
+    await d.emit('CHAT_COMPLETION_SETTINGS_READY', old);
+    assert.equal(d.checks.size, 0);
+    await d.emit('GENERATION_ENDED');
+    await d.begin();
+    const fresh = await request(d);
+    fresh.messages = fresh.messages.filter(m => m.content !== 'text X');
+    await d.emit('CHAT_COMPLETION_SETTINGS_READY', fresh);
+    assert.equal(d.checks.get('X').state, 'miss');
+    assert.equal(d.checks.get('Y').state, 'ok');
+});
+
+test('ignore wrong provider request, still verify matching send and escape its label', async () => {
+    const d = device(server());
+    await connect(d, 'custom', 'model<test>');
+    await d.begin();
+    const data = await request(d);
+    await d.emit('CHAT_COMPLETION_SETTINGS_READY', { ...data, chat_completion_source: 'vertexai' });
+    assert.equal(d.checks.size, 0);
+    await d.emit('CHAT_COMPLETION_SETTINGS_READY', data);
+    assert.equal(d.checks.get('X')?.state, 'ok');
+    assert.match(d.last(), /model&lt;test&gt;/);
+});
+
+test('preset plus provider changes preserve links, even when incoming settings arrive before model event', async () => {
+    const d = device(server());
+    d.item('X').presets = ['A'];
+    for (const [source, model] of routes) {
+        const name = source === 'vertexai' ? 'A' : 'B';
+        await d.preset(name, name.toLowerCase());
+        await connect(d, source, model);
+        await d.begin();
+        const data = await request(d);
+        assert.deepEqual(data.messages.map(m => m.content), name === 'A' ? ['text X', 'text Y'] : ['text Y']);
+        await d.emit('CHAT_COMPLETION_SETTINGS_READY', data);
+        assert.equal(d.checks.get('Y')?.state, 'ok');
+        assert.equal(d.checks.has('X'), name === 'A');
+        await d.emit('GENERATION_ENDED');
+    }
+});
+
+test('source switch during assembly leaves injected entries until prompt ready, then removes them', async () => {
+    const d = device(server());
+    await connect(d, ...routes[0]);
+    await d.begin();
+    d.oai.chat_completion_source = 'openrouter';
+    await d.emit('CHATCOMPLETION_SOURCE_CHANGED', 'openrouter');
+    assert.equal(d.messages().length, 2);
+    await d.send();
+    assert.equal(d.messages().length, 0);
+    assert.equal(d.checks.size, 0);
+    await d.begin();
+    await d.send();
+    assert.equal(d.checks.get('X').state, 'ok');
+    await d.emit('CONNECTION_PROFILE_LOADED', 'different profile');
+    assert.equal(d.checks.size, 0);
 });

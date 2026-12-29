@@ -516,7 +516,7 @@ function finderProfiles() {
 
 function chatModel() {
     try {
-        return getContext().getChatCompletionModel?.() || '';
+        return openai.getChatCompletionModel?.() ?? getContext().getChatCompletionModel?.() ?? '';
     } catch {
         return '';
     }
@@ -904,7 +904,17 @@ function piecesOf(text) {
         .filter((x) => x.length > 1);
 }
 
-function verify(chat) {
+function connection() {
+    return { chat_completion_source: oai_settings.chat_completion_source, model: chatModel() };
+}
+
+// 구버전이나 자동 모델 선택에서는 일부 필드가 비어 있을 수 있다.
+function matchesConnection(expected, actual) {
+    return ['chat_completion_source', 'model'].every(key =>
+        !expected[key] || !actual[key] || expected[key] === actual[key]);
+}
+
+function verify(chat, request = {}) {
     const messages = chat.map((m) => (Array.isArray(m.content) ? m.content.map((c) => c?.text ?? '').join(' ') : String(m.content ?? '')).replace(/\s+/g, ' '));
     const items = activeItems();
     let missed = 0;
@@ -917,25 +927,30 @@ function verify(chat) {
         }
         const at = messages.findIndex((m) => pieces.every((x) => m.includes(x)));
         if (at >= 0) {
-            checks.set(it.id, { state: 'ok', text: `${placeText(it)}에 들어갔어요` });
+            checks.set(it.id, { state: 'ok', text: '전송 직전 메시지에서 조각 내용을 확인했어요' });
         } else {
             missed++;
             checks.set(it.id, {
                 state: 'miss',
-                text: '방금 받은 답변에 못 들어갔어요\n채팅이 너무 길거나¦다른 확장이 내용을 바꿨을 수 있어요',
+                text: '전송 직전 메시지에서 조각을 찾지 못했어요\n채팅이 너무 길거나¦다른 확장이 내용을 바꿨을 수 있어요',
             });
         }
     }
-    finishCheck(items.length, missed);
+    const label = [request.chat_completion_source || oai_settings.chat_completion_source, request.model || chatModel()]
+        .filter(Boolean).join(' · ');
+    finishCheck(items.length, missed, label);
 }
 
 const missedItems = () => activeItems().filter((it) => checks.get(it.id)?.state === 'miss');
 
-function finishCheck(total, missed) {
+function finishCheck(total, missed, label) {
     const time = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
     const unknown = [...checks.values()].filter((c) => c.state === 'unknown').length;
+    const result = missed ? `${total}개 중 ${missed}개 누락`
+        : unknown ? `${total}개 중 ${unknown}개 확인 불가` : `${total}개 모두 확인`;
+    const icon = missed ? 'fa-triangle-exclamation' : unknown ? 'fa-circle-question' : 'fa-circle-check';
     lastCheck = total
-        ? `<i class="fa-solid ${missed ? 'fa-triangle-exclamation' : 'fa-circle-check'}"></i> <span class="jg-ph">방금 받은 답변(${time})에</span> ${missed ? `${total}개 중 ${missed}개가 못 들어갔어요` : unknown ? `${total}개 중 ${unknown}개는 확인할 수 없어요` : `${total}개 모두 잘 들어갔어요`}`
+        ? `<i class="fa-solid ${icon}"></i> 전송 직전(${time}) · ${result}${label ? `<br><small style="overflow-wrap:anywhere">${esc(label)}</small>` : ''}`
         : '';
     // 빠진 조각이 있을 때만, 어떤 조각인지 이름까지 알린다
     if (missToast) toastr.clear(missToast);
@@ -943,7 +958,7 @@ function finishCheck(total, missed) {
     if (missed && !S().muteMissed) {
         const names = missedItems().map((it) => `“${it.name || '이름 없음'}”`);
         const who = names.length > 3 ? `${names.slice(0, 3).join(', ')} 외 ${names.length - 3}개` : names.join(', ');
-        missToast = toastr.warning(`이번 답변에 안 들어간 조각이 있어요: ${who}`, '🧩 조각 프롬 퍼즐', { escapeHtml: true, timeOut: 6000 });
+        missToast = toastr.warning(`전송 직전 메시지에서 찾지 못한 조각이 있어요: ${who}`, '🧩 조각 프롬 퍼즐', { escapeHtml: true, timeOut: 6000 });
     }
     drawMenu();
     drawChecks();
@@ -978,7 +993,7 @@ function drawChecks() {
 }
 
 function drawLast() {
-    $('#jogak_last').html(lastCheck || (main_api !== 'openai' ? wrap('지금 연결 방식에서는 조각이 안 들어가요.\nAPI 연결을¦Chat Completion으로 바꿔 주세요.') : '') || wrap('답변을 하나 받으면¦조각들이 잘 들어갔는지 알려 드려요.'));
+    $('#jogak_last').html(lastCheck || (main_api !== 'openai' ? wrap('지금 연결 방식에서는 조각이 안 들어가요.\nAPI 연결을¦Chat Completion으로 바꿔 주세요.') : '') || wrap('다음 전송 직전에¦조각이 들어갔는지 확인해요.'));
 }
 
 /* ---------- UI ---------- */
@@ -1080,7 +1095,7 @@ function putHtml(it) {
     if (!linkedHere(it)) return '<button type="button" class="jg-put" title="지금 프롬프트에도 넣어요"><i class="fa-solid fa-link"></i>연결하기</button>';
     if (it.enabled && !it.text.trim()) return '<button type="button" class="jg-put empty" aria-pressed="true" title="내용을 적으면 들어가요">내용 없음</button>';
     const state = checks.get(it.id)?.state;
-    const status = S().off ? '전체 꺼짐' : switchingPreset || !baseOrder()?.length ? '대기 중'
+    const status = S().off ? '전체 꺼짐' : main_api !== 'openai' ? '연결 확인' : switchingPreset || !baseOrder()?.length ? '대기 중'
         : state === 'ok' ? '<i class="fa-solid fa-check"></i>적용됨' : state === 'miss' ? '누락됨' : '켜짐';
     return `<button type="button" class="jg-put ${it.enabled ? 'on' : ''}" aria-pressed="${!!it.enabled}">${it.enabled ? status : '미적용'}</button>`;
 }
@@ -2050,7 +2065,7 @@ function openQuick() {
         if (!it.text.trim()) return '내용이 비어 있어서 안 들어가요';
         const c = checks.get(it.id);
         if (!linkedHere(it)) return '다른 프롬프트에 연결돼 있어요';
-        if (c?.state === 'miss') return '방금 받은 답변에 못 들어갔어요';
+        if (c?.state === 'miss') return '전송 직전 메시지에서 조각을 찾지 못했어요';
         if (it.auto && proposalOf(it)) return wrap('AI가 자리를 찾았어요.¦펼쳐서 확인해 주세요');
         return it.enabled ? wrap(esc(placeText(it)).replace('” 바로','”¦바로')) : '';
     };
@@ -2518,7 +2533,7 @@ jQuery(() => {
             sends--;
             // 다른 확장이 그 뒤에 내용을 바꿀 수 있어서, AI에게 보내기 바로 직전의 글로 확인한다
             if (sendEvent) {
-                waiting = true;
+                waiting = connection();
                 eventSource.makeLast?.(sendEvent, checkSent);
             } else verify(data.chat);
         }
@@ -2533,13 +2548,33 @@ jQuery(() => {
     // 요약·번역처럼 뒤에서 따로 보내는 요청(quiet)은 건너뛴다
     const checkSent = (data) => {
         if (!waiting || data?.type === 'quiet' || !Array.isArray(data?.messages)) return;
+        if (!matchesConnection(waiting, data) || !matchesConnection(waiting, connection())) return;
         waiting = false;
-        verify(data.messages);
+        verify(data.messages, data);
     };
     on(sendEvent, checkSent);
-    on(event_types.GENERATION_STOPPED, () => { waiting = false; });
+    // 프리셋을 그대로 두고 모델·연결만 전환해도 이전 요청의 확인 표시는 무효다.
+    // 이미 조립 중인 요청에서 조각을 일찍 빼지 않도록 검증 상태만 초기화한다.
+    let connectionTimer;
+    const connectionChanged = () => {
+        waiting = false;
+        sends = 0;
+        checks.clear();
+        lastCheck = '';
+        if (missToast) toastr.clear(missToast);
+        missToast = undefined;
+        clearTimeout(connectionTimer);
+        connectionTimer = setTimeout(() => {
+            if (!switchingPreset) redrawAll();
+        }, 0);
+    };
+    on(event_types.MAIN_API_CHANGED, connectionChanged);
+    on(event_types.CHATCOMPLETION_SOURCE_CHANGED, connectionChanged);
+    on(event_types.CHATCOMPLETION_MODEL_CHANGED, connectionChanged);
+    on(event_types.CONNECTION_PROFILE_LOADED, connectionChanged);
     // 무슨 일이 있어도 생성이 끝나면 뺀다
     const stripAll = () => {
+        waiting = false;
         building = 0;
         sends = 0;
         strip();
@@ -2551,7 +2586,6 @@ jQuery(() => {
         presetEpoch++;
         clearTimeout(findTimer);
         finding.clear();
-        waiting = false;
         stripAll();
     });
     on(event_types.OAI_PRESET_CHANGED_AFTER, () => {

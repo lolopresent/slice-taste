@@ -225,7 +225,13 @@ function mergeBackup(data) {
 
 // .txt는 파일 하나가 조각 하나. 한꺼번에 들어가지 않게 꺼진 채로 더한다
 function addTexts(texts) {
-    const fresh = texts.filter(({ text }) => !S().items.some((it) => it.text.trim() === text));
+    const seen = new Set(S().items.map(it => it.text.trim()));
+    const fresh = texts.filter(({ text }) => {
+        const body = text.trim();
+        if (seen.has(body)) return false;
+        seen.add(body);
+        return true;
+    });
     for (const { name, text } of fresh) S().items.push({ ...newItem(), name, text, enabled: false, collapsed: true });
     if (fresh.length) {
         saveSettingsDebounced();
@@ -663,8 +669,9 @@ async function findPlaces(items, direct = false) {
     }
     redrawCards(items);
     try {
+        if (direct && (S().off || S().noAutoFind)) return;
         const list = parseFinder(await askFinder(maskMacros(`PROMPT LIST\n${rows.join('\n')}${contents ? `\n\nPROMPT CONTENTS\n${contents}` : ''}\n\nSNIPPETS\n${snippets.join('\n')}`)));
-        if (epoch !== presetEpoch) return;
+        if (epoch !== presetEpoch || (direct && (S().off || S().noAutoFind))) return;
         const current = new Map(S().items.map(it => [it.id, it]));
         const hits = new Map();
         for (const hit of list) {
@@ -713,9 +720,10 @@ async function findPlaces(items, direct = false) {
 let findTimer;
 function findForNewPreset() {
     clearTimeout(findTimer);
+    if (S().off || S().noAutoFind) return;
     findTimer = setTimeout(() => {
         const order = baseOrder();
-        if (!order?.length || S().noAutoFind) return;
+        if (!order?.length || S().off || S().noAutoFind) return;
         const items = S().items.filter((it) => it.enabled && linkedHere(it) && it.auto
             && (Object.keys(it.autoPlacements ?? {}).length || Object.keys(it.proposals ?? {}).length)
             && !proposalOf(it)
@@ -753,6 +761,8 @@ async function runReview() {
     const order = (baseOrder() ?? []).filter((e) => !String(e.identifier).startsWith(PREFIX)).map((e) => ({ ...e }));
     if (!items.length || !order.length || review.state === 'busy') return;
     const names = order.map((e) => promptName(e.identifier));
+    const epoch = presetEpoch, preset = currentPreset(), signature = JSON.stringify(items.map(signOf));
+    const outdated = () => epoch !== presetEpoch || preset !== currentPreset() || signature !== JSON.stringify(activeItems().map(signOf));
     review = { state: 'busy', by: finderLabel(checkerId()) };
     drawReview();
     try {
@@ -785,6 +795,7 @@ async function runReview() {
         console.warn('[조각프롬] 겹침 검사 실패', error);
         review = { state: 'error', text: error instanceof SyntaxError ? 'AI 답을 읽지 못했어요' : errorText(error) };
     }
+    if (outdated()) review = { state: 'error', text: '프리셋이나 조각이 바뀌어 다시 검사해 주세요.' };
     drawReview();
 }
 
@@ -961,29 +972,87 @@ function verify(chat, request = {}) {
     // 독립 메시지는 원문으로 바로 확인한다. 합쳐졌거나 변환된 경우에만 공백을 정리한다.
     const raw = items.length ? chat.map(m => Array.isArray(m.content)
         ? m.content.map(c => c?.text ?? '').join(' ') : String(m.content ?? '')) : [];
-    const exact = items.length >= 8 ? new Set(raw) : null;
-    let normalized;
+    // A complete ordered body proves position, not the original role after merging.
+    const byKey = new Map(items.map(it => [PREFIX + it.id, it]));
+    const ordered = buildList(baseOrder() ?? [], items).order.map(e => byKey.get(e.identifier)).filter(Boolean);
+    const mergedSystem = chat.length === 1 && chat[0].role === 'system';
+    const sequence = ordered.length > 1 && ordered.some(it => (it.role || 'system') === 'system')
+        && new Set(ordered.map(it => it.text)).size === ordered.length
+        && (raw.join('\n') === ordered.map(it => it.text).join('\n') ||
+            (mergedSystem && new Set(ordered.map(it => normalizeSpacing(it.text).trim())).size === ordered.length &&
+                normalizeSpacing(raw[0]).trim() === ordered.map(it => normalizeSpacing(it.text).trim()).join(' ')))
+        && (mergedSystem ||
+            (chat.length === ordered.length && ordered.every((it,i) => chat[i].role === (it.role || 'system') && raw[i] === it.text)));
+    const roles = chat.map(m => m.role ?? 'system');
+    // Positions are offsets within messages, not an unordered set of matching text.
+    const bodies = sequence ? [] : raw.map(normalizeSpacing);
+    const spans = [];
+    let uncertainOrder = false;
     let missed = 0;
     checks.clear();
-    for (const it of items) {
-        const pieces = verificationPieces(it);
+    const unknown = (it, text) => checks.set(it.id, { state: 'unknown', text });
+    for (const it of ordered) {
+        const literal = it.text.trim();
+        const pieces = literal.length === 1 ? [literal] : verificationPieces(it);
         if (!pieces.length) {
-            checks.set(it.id, { state: 'unknown', text: '매크로만 있어서 확인할 수 없어요' });
+            unknown(it, '매크로만 있어서 확인할 수 없어요');
             continue;
         }
-        let found = exact?.has(it.text);
-        if (!found) {
-            normalized ??= raw.map(normalizeSpacing);
-            found = normalized.some(m => pieces.every(x => m.includes(x)));
+        const role = it.role || 'system';
+        let hit, ambiguous = false, wrongRole = false;
+        for (let i = 0; i < bodies.length; i++) {
+            const body = bodies[i];
+            const start = body.indexOf(pieces[0]);
+            if (start < 0 || !pieces.every(x => body.includes(x))) continue;
+            if (roles[i] !== role) { wrongRole = true; continue; }
+            if (role === 'user' && chat[i].identifier !== PREFIX + it.id) { ambiguous = true; continue; }
+            let end = start;
+            for (const piece of pieces) {
+                const pos = body.indexOf(piece, end);
+                if (pos < 0) { ambiguous = true; break; }
+                end = pos + piece.length;
+            }
+            if (hit || body.indexOf(pieces[0], start + 1) !== -1 ||
+                body.lastIndexOf(pieces.at(-1)) + pieces.at(-1).length !== end) ambiguous = true;
+            hit = { it, i, start, end };
         }
-        if (found) {
+        if (sequence && mergedSystem && role !== 'system') {
+            checks.set(it.id, {
+                state: 'unknown', contentVerified: true, orderVerified: true, roleVerified: false,
+                text: `본문과 순서는 확인했지만 system 메시지로 병합되어 ${role} 역할은 확인할 수 없어요`,
+            });
+        } else if (ambiguous) {
+            uncertainOrder = true;
+            unknown(it, '본문의 위치나 출처가 불분명해 순서를 확인할 수 없어요');
+        } else if (sequence || hit) {
+            if (hit) spans.push(hit);
             checks.set(it.id, { state: 'ok', text: '전송 직전 메시지에서 조각 내용을 확인했어요' });
         } else {
             missed++;
-            checks.set(it.id, {
-                state: 'miss',
-                text: '전송 직전 메시지에서 조각을 찾지 못했어요\n채팅이 너무 길거나¦다른 확장이 내용을 바꿨을 수 있어요',
-            });
+            checks.set(it.id, { state: 'miss', text: wrongRole
+                ? '본문은 있지만 지정한 역할에서는 찾지 못했어요'
+                : '전송 직전 메시지에서 조각을 찾지 못했어요\n채팅이 너무 길거나¦다른 확장이 내용을 바꿨을 수 있어요' });
+        }
+    }
+    // A prefix maximum and suffix minimum mark every participant in an inversion.
+    function flag(span, other) {
+        if (span.i === other.i && span.start < other.end && other.start < span.end) {
+            if (checks.get(span.it.id)?.state !== 'order') unknown(span.it, '본문이 겹쳐 순서를 확인할 수 없어요');
+        } else checks.set(span.it.id, { state: 'order', text: '전송 순서가 설정한 배치와 달라요' });
+    }
+    let latest, earliest;
+    for (const cur of spans) {
+        if (latest && (latest.i > cur.i || (latest.i === cur.i && latest.end > cur.start))) flag(cur, latest);
+        if (!latest || latest.i < cur.i || (latest.i === cur.i && latest.end < cur.end)) latest = cur;
+    }
+    for (let k = spans.length - 1; k >= 0; k--) {
+        const cur = spans[k];
+        if (earliest && (earliest.i < cur.i || (earliest.i === cur.i && earliest.start < cur.end))) flag(cur, earliest);
+        if (!earliest || earliest.i > cur.i || (earliest.i === cur.i && earliest.start > cur.start)) earliest = cur;
+    }
+    if (uncertainOrder) {
+        for (const { it } of spans) if (checks.get(it.id)?.state === 'ok') {
+            unknown(it, '다른 조각의 위치가 불분명해 상대 순서를 확인할 수 없어요');
         }
     }
     const label = [request.chat_completion_source || oai_settings.chat_completion_source, request.model || chatModel()]
@@ -996,9 +1065,11 @@ const missedItems = () => activeItems().filter((it) => checks.get(it.id)?.state 
 function finishCheck(total, missed, label) {
     const time = new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
     const unknown = [...checks.values()].filter((c) => c.state === 'unknown').length;
-    const result = missed ? `${total}개 중 ${missed}개 누락`
-        : unknown ? `${total}개 중 ${unknown}개 확인 불가` : `${total}개 모두 확인`;
-    const icon = missed ? 'fa-triangle-exclamation' : unknown ? 'fa-circle-question' : 'fa-circle-check';
+    const mergedRoles = [...checks.values()].filter(c => c.roleVerified === false).length;
+    const reversed = [...checks.values()].filter(c => c.state === 'order').length;
+    const issues = [missed && `${missed}개 누락`, reversed && `${reversed}개 순서 불일치`, mergedRoles && `${mergedRoles}개 병합 · 역할 확인 불가`, unknown > mergedRoles && `${unknown - mergedRoles}개 확인 불가`].filter(Boolean);
+    const result = issues.length ? `${total}개 중 ${issues.join(' · ')}` : `${total}개 모두 확인`;
+    const icon = missed || reversed ? 'fa-triangle-exclamation' : unknown ? 'fa-circle-question' : 'fa-circle-check';
     lastCheck = total
         ? `<i class="fa-solid ${icon}"></i> 전송 직전(${time}) · ${result}${label ? `<br><small style="overflow-wrap:anywhere">${esc(label)}</small>` : ''}`
         : '';
@@ -1020,7 +1091,7 @@ function checkHtml(it) {
     const line = (state, icon, text) => `<div class="jg-check ${state}"><i class="fa-solid ${icon}"></i><span>${wrap(esc(text).replace('” 바로','”¦바로'))}</span></div>`;
     if (!linkedHere(it)) return line('', 'fa-link', `${linkedNames(it)}에 연결돼 있어서¦지금은 안 들어가요`);
     const c = checks.get(it.id);
-    if (c) return line(c.state, { ok: 'fa-circle-check', miss: 'fa-triangle-exclamation', unknown: 'fa-circle-question' }[c.state], c.text);
+    if (c) return line(c.state, { ok: 'fa-circle-check', miss: 'fa-triangle-exclamation', order: 'fa-triangle-exclamation', unknown: 'fa-circle-question' }[c.state], c.text);
     const place = placeText(it);
     return place ? line('', 'fa-location-dot', `${place}에 들어가요`) : '';
 }
@@ -1156,7 +1227,7 @@ function putHtml(it) {
     if (it.enabled && !it.text.trim()) return '<button type="button" class="jg-put empty" aria-pressed="true" title="내용을 적으면 들어가요">내용 없음</button>';
     const state = checks.get(it.id)?.state;
     const status = S().off ? '전체 꺼짐' : main_api !== 'openai' ? '연결 확인' : switchingPreset || !baseOrder()?.length ? '대기 중'
-        : state === 'ok' ? '<i class="fa-solid fa-check"></i>적용됨' : state === 'miss' ? '누락됨' : '켜짐';
+        : state === 'ok' ? '<i class="fa-solid fa-check"></i>적용됨' : state === 'miss' ? '누락됨' : state === 'order' ? '순서 불일치' : state === 'unknown' ? '확인 불가' : '켜짐';
     return `<button type="button" class="jg-put ${it.enabled ? 'on' : ''}" aria-pressed="${!!it.enabled}">${it.enabled ? status : '미적용'}</button>`;
 }
 
@@ -2024,6 +2095,7 @@ function buildUI() {
 
     $('#jogak_list').on('change', '.jg-autofind', function () {
         S().noAutoFind = !this.checked;
+        if (S().noAutoFind) clearTimeout(findTimer);
         $('.jg-autofind').prop('checked', this.checked);
         saveSettingsDebounced();
         if (this.checked) findForNewPreset();
@@ -2175,7 +2247,7 @@ function openQuick() {
         if (!it.text.trim()) return '내용이 비어 있어서 안 들어가요';
         const c = checks.get(it.id);
         if (!linkedHere(it)) return '다른 프롬프트에 연결돼 있어요';
-        if (c?.state === 'miss') return '전송 직전 메시지에서 조각을 찾지 못했어요';
+        if (c && c.state !== 'ok') return wrap(esc(c.text));
         if (it.auto && proposalOf(it)) return wrap('AI가 자리를 찾았어요.¦펼쳐서 확인해 주세요');
         return it.enabled ? wrap(esc(placeText(it)).replace('” 바로','”¦바로')) : '';
     };
@@ -2319,6 +2391,7 @@ function openQuick() {
         }
         if (e.target.matches('[data-all]')) {
             S().off = !e.target.checked;
+            if (S().off) clearTimeout(findTimer);
             dialog.querySelector('.jgq-list').classList.toggle('off', S().off);
             checks.clear();
             lastCheck = '';
@@ -2476,18 +2549,31 @@ function acceptRemote(remote) {
     const sibling = lastWrite && rev !== revision && remote.parent === lastWrite.parent;
     // 같은 버전의 파일을 읽은 뒤 설정만 저장하고 종료한 경우에는 그 설정이 아직 업로드되지 않았다.
     const resume = revision === undefined && S().syncRev === rev;
+    // Older installations stored a revision without its common snapshot.
+    // Keep the server version active and preserve divergent local text as disabled copies.
+    const legacy = revision === undefined && S().syncRev && !S().syncBase && !resume && local !== incoming;
     const base = sibling ? lastWrite.before : resume ? incoming : syncedSnap;
     if (rev !== revision) lastWrite = undefined;
     revision = S().syncRev = rev;
-    syncedSnap = incoming;
-    if (incoming === local || incoming === base) return local;
-    const merged = local === base ? JSON.parse(incoming)
+    syncedSnap = S().syncBase = incoming;
+    if (legacy) {
+        const remoteItems = new Map(remote.items.map(it => [it.id,it]));
+        const copies = S().items.filter(it => remoteItems.get(it.id)?.text !== it.text)
+            .map(it => ({ ...it, id: newItem().id, enabled: false, name: it.name + ' (이전 기기 사본)' }));
+        if (copies.length) {
+            remote = JSON.parse(incoming);
+            remote.items.push(...copies);
+            toastr.warning('이전 버전의 공통 기록이 없어 이 기기의 다른 본문을 꺼진 사본으로 보관했어요.');
+        }
+    }
+    if (!legacy && (incoming === local || incoming === base)) return local;
+    const merged = legacy ? remote : local === base ? JSON.parse(incoming)
         : mergeSync(JSON.parse(base), JSON.parse(local), JSON.parse(incoming));
     if (merged.conflicts) {
         const extra = merged.copies ? ` 본문이 겹친 ${merged.copies}개는 꺼진 사본도 남겼어요.` : '';
         toastr.warning(`조각 ${merged.conflicts}개에서 수정이 겹쳐 이 기기의 값이나 삭제 전 수정본을 유지했어요.${extra}`, '🧩 조각 프롬 퍼즐');
     }
-    const result = local === base ? incoming : snapshot(merged);
+    const result = !legacy && local === base ? incoming : snapshot(merged);
     if (result === local) return local;
     const folded = new Map(S().items.map((it) => [it.id, it.collapsed]));
     S().items = merged.items.map((it) => ({ ...it, collapsed: folded.get(it.id) ?? true }));
@@ -2521,7 +2607,8 @@ async function upload(snap) {
     if (!r.ok) throw new Error(`동기화 쓰기 실패 (${r.status})`);
     lastWrite = { parent, before: syncedSnap };
     revision = S().syncRev = rev;
-    syncedSnap = snap;
+    syncedSnap = S().syncBase = snap;
+    saveSettingsDebounced();
     // 파일 API에는 조건부 쓰기가 없다. 바로 뒤에 덮인 경우에도 다시 합친다.
     setTimeout(() => { if (revision === rev) pullRemote(true); }, 2000);
 }
@@ -2565,6 +2652,12 @@ jQuery(() => {
     if (!S().placements || typeof S().placements !== 'object') S().placements = {};
     restoreFolds();
     syncedSnap = snapshot(S());
+    if (S().syncRev && typeof S().syncBase === 'string') {
+        try {
+            const base = JSON.parse(S().syncBase);
+            if (Array.isArray(base.items) && base.items.every(it => it?.id) && record(base.placements)) syncedSnap = snapshot(base);
+        } catch { toastr.warning('동기화 기준을 읽지 못했어요. 백업을 확인해 주세요.'); }
+    }
 
     delete S().finderNamesOnly;
     delete S().finderScope;

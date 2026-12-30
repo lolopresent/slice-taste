@@ -60,7 +60,7 @@ function device(db, settings = initial(), storage = new Map()) {
         event_types: new Proxy({}, { get: (_, k) => k }),
         saveSettingsDebounced: () => saved.push(structuredClone(extension_settings.jogak_prom)),
         getContext: () => ({ getRequestHeaders: () => ({}), getChatCompletionModel: () => oai.model }),
-        generateRaw: () => db.ai,
+        generateRaw: () => { db.calls = (db.calls || 0) + 1; return db.ai; },
         $: jquery, jQuery: fn => fn(), document: { ...el, getElementById: () => el, createElement: () => el },
         getComputedStyle: () => ({ color: 'rgb(0,0,0)' }),
         requestAnimationFrame: () => 1, IntersectionObserver: class { observe() {} },
@@ -94,7 +94,7 @@ function device(db, settings = initial(), storage = new Map()) {
             throw Error('Unexpected request ' + url);
         },
     };
-    const load = new Function(...Object.keys(host), body + '\nreturn { S, matched, previewHtml, syncRows, itemHtml, pullRemote, pushRemote, syncAtStart, activeItems, putHtml, spotHtml, pressPut, checks, findPlaces, promptName, last: () => lastCheck, rememberFolds: typeof rememberFolds === "function" && rememberFolds };');
+    const load = new Function(...Object.keys(host), body + '\nreturn { S, runReview, reviewResult: () => review, matched, previewHtml, syncRows, itemHtml, pullRemote, pushRemote, syncAtStart, activeItems, putHtml, spotHtml, pressPut, checks, findPlaces, promptName, last: () => lastCheck, rememberFolds: typeof rememberFolds === "function" && rememberFolds };');
     const api = load(...Object.values(host));
     async function preset(name, id) {
         oai.preset_settings_openai = name;
@@ -662,7 +662,20 @@ test('14 pieces across presets and models: same anchor, auto/manual, depth, disa
                     if (merge) data.messages = [{ role: 'system', content: data.messages.map(m => m.content).join('\n') }];
                     await d.emit('CHAT_COMPLETION_SETTINGS_READY', data);
                     assert.equal(d.checks.size, wanted.length);
-                    for (const id of wanted) assert.equal(d.checks.get(id)?.state, 'ok');
+                    // Combining a user piece into a system message retains its text and
+                    // position but cannot prove its original role survived.
+                    for (const id of wanted) {
+                        const result = d.checks.get(id);
+                        if (merge && id === 'user') {
+                            assert.equal(result.state, 'unknown');
+                            assert.equal(result.contentVerified, true);
+                            assert.equal(result.orderVerified, true);
+                            assert.equal(result.roleVerified, false);
+                            assert.match(result.text, /user 역할/);
+                            assert.match(d.last(), /역할 확인 불가/);
+                            assert.doesNotMatch(d.last(), /모두 확인/);
+                        } else assert.equal(result?.state, 'ok');
+                    }
                     await d.emit('GENERATION_ENDED');
                     assert.equal(prompts.length, 1);
                     assert.equal(d.manager.order.length, 1);
@@ -834,4 +847,50 @@ test('a summary generation that ends inside the real send does not cancel its pi
     await d.send();
     assert.equal(d.checks.get('X').state, 'ok');
     assert.equal(d.messages().filter(m => m.content === x.text).length, 0);
+});
+
+test('restart after local edit before upload keeps both edits', async () => {
+    const db = server(); db.file.rev = 'v1';
+    const pc = device(db);
+    await pc.pullRemote(true);
+    pc.item('X').text = 'unsent';
+    const saved = structuredClone(pc.state);
+    db.file.rev = 'v2';
+    db.file.items[1].text = 'phone';
+    const again = device(db, saved);
+    await again.pullRemote(true);
+    assert.deepEqual(texts(again.state), { X:'unsent', Y:'phone' });
+});
+test('chat user text is not evidence for a missing system piece', async () => {
+    const d = device(server());
+    d.item('X').text = '안녕하세요';
+    await d.begin();
+    await d.send([{ role:'user', content:'안녕하세요, 반갑습니다.' }]);
+    assert.equal(d.checks.get('X').state, 'miss');
+});
+for (const mode of ['before', 'after', 'allowed']) test('automatic placement toggle ' + mode, async () => {
+    const db = server(), d = device(db);
+    db.ai = '[]';
+    Object.assign(d.item('X'), {auto:true, autoPlacements:{A:{anchor:'old',where:'before'}}});
+    d.state.off = mode === 'before';
+    await d.preset('B','b');
+    if (mode === 'after') d.state.off = true;
+    await d.run(1500);
+    assert.equal(db.calls ?? 0, mode === 'allowed' ? 1 : 0);
+});
+test('legacy mismatched revision preserves unsent text as disabled copy',async()=>{
+    const db=server(), local=initial();
+    local.syncRev='v1';local.items[0].text='PC';
+    db.file.rev='v2';db.file.items[1].text='phone';
+    const d=device(db,local);await d.pullRemote(true);
+    assert.equal(d.item('Y').text,'phone');
+    assert.ok(d.state.items.some(it=>it.text==='PC' && !it.enabled));
+    assert.ok(d.warnings.length);
+});
+test('delayed review from A never labeled B',async()=>{
+    const db=server(),ready=deferred();db.ai=ready.promise;
+    const d=device(db);const review=d.runReview();
+    await d.preset('B','b');ready.resolve('{"issues":[]}');await review;
+    assert.equal(d.reviewResult().state,'error');
+    assert.equal(d.reviewResult().preset,undefined);
 });
